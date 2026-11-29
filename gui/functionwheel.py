@@ -59,7 +59,7 @@ class FunctionWheel(qt.QFrame):
             # Clean up self
             self.setParent(None)
             self.deleteLater()
-        except:
+        except Exception:
             pass
 
     def __init__(self, parent: Any = None, main_form: Any = None) -> None:

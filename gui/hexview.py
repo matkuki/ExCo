@@ -49,7 +49,10 @@ class HexView(qt.QFrame):
             pass
         self.modification_time = modification_time
 
-        # Register with the shared path watcher (only remove what we added)
+        # Take a reference on the file in the shared path watcher; True means
+        # this view holds one and gives it back in 'shutdown'. References are
+        # counted, so a hex view and an editor of the same file no longer
+        # switch the watch off for each other.
         self._added_watch = False
         main_form_tools = getattr(main_form, "tools", None)
         if main_form_tools is not None:
@@ -238,6 +241,7 @@ class HexView(qt.QFrame):
     def shutdown(self) -> None:
         if not self._added_watch:
             return
+        self._added_watch = False
         tools = getattr(self.main_form, "tools", None)
         if tools is not None:
             tools.pathwatcher_remove(self.save_path)

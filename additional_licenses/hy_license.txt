@@ -45,3 +45,8 @@ into the public domain under CC0... see CC0_1.0.txt!
 
 The new Hy logo is Copyright CC-BY-SA 4.0 Kenan Bölükbaşı, thanks, Kenan!
 http://www.kenanb.com/posts/Hy-Programming-Language-Logo.html
+
+Cuddles, the Hy mascot, was drawn by Karen Rustard. The vector version
+bundled here is Hy's docs/_static/cuddles.svg; Cuddles is released under
+CC0 1.0 Universal along with the Hy documentation:
+https://github.com/hylang/hy/blob/master/docs/_static/CC0_1.0.txt

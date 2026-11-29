@@ -68,7 +68,22 @@ def _ensure_maps() -> None:
         "bash": lambda: lexers.Bash(),
         "lua": lambda: lexers.Lua(),
         "markdown": lambda: lexers.Markdown(),
-        "c#": lambda: lexers.CPP(),
+        # 'constants.supported_file_extentions' names the C# type "csharp".
+        # This map only had a "c#" key (and gave it the C++ lexer), so .cs
+        # files never matched and opened as plain text. Both keys now use
+        # the dedicated built-in C# lexer; "c#" stays as an alias, matching
+        # the icon table in 'functions.py'.
+        "csharp": lambda: lexers.CSharp(),
+        "c#": lambda: lexers.CSharp(),
+        # These file types are produced by 'constants.supported_file_extentions'
+        # and their built-in lexers exist, but they had no entry here, so
+        # .json/.pl/.pm/.coffee/.ini files opened as plain text.
+        # (CoffeeScript also needed the 'instanceproperty' theme font that
+        # was added to every bundled theme; without it the lexer raised.)
+        "json": lambda: lexers.JSON(),
+        "perl": lambda: lexers.Perl(),
+        "coffeescript": lambda: lexers.CoffeeScript(),
+        "ini": lambda: lexers.Properties(),
         "java": lambda: lexers.Java(),
         "javascript": lambda: lexers.JavaScript(),
         "octave": lambda: lexers.Octave(),
@@ -128,6 +143,13 @@ def _ensure_maps() -> None:
         lexers.Zig: (False, "//", None),
         lexers.Rust: (False, "//", None),
         lexers.Go: (False, "//", None),
+        # Comment styles for the lexers newly reachable from the file-type
+        # map above. JSON has no comment syntax, so it falls back to the
+        # '(False, None, None)' default in 'get_comment_style_for_lexer'.
+        lexers.CSharp: (False, "//", None),
+        lexers.Perl: (False, "#", None),
+        lexers.CoffeeScript: (False, "#", None),
+        lexers.Properties: (False, ";", None),
     }
 
 

@@ -259,7 +259,7 @@ class CustomButton(qt.QLabel):
                 self.main_form.view.last_executed_function_text = self.function_text
                 # Execute the buttons stored function
                 self.function()
-            except:
+            except Exception:
                 traceback.print_exc()
                 message = "You need to focus one of the editor windows first!"
                 self.main_form.display.repl_display_message(

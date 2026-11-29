@@ -25,11 +25,14 @@ import html
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import weakref
 from typing import Any, Callable
 
 import qt
+import components.watchrelease
 
 
 class VcsState(enum.Enum):
@@ -71,6 +74,17 @@ MAX_HG_SUBDIRS: int = 200
 # most files that fingerprint looks at.
 POLL_INTERVAL_MS: int = 3000
 MAX_FINGERPRINT_ENTRIES: int = 5000
+# Status queries running at once, across every key. Each walks a whole
+# working copy; navigating quickly through a large repository used to start
+# one per directory visited, all at the same time.
+MAX_CONCURRENT_QUERIES: int = 2
+# Keys whose snapshots the provider keeps. One entry per (repository[,
+# directory]) ever shown used to stay cached, and its metadata watched,
+# for the life of the application.
+MAX_CACHED_KEYS: int = 32
+# Directories per key whose fingerprints a query records (the tabs showing
+# different directories of one git repository share its key).
+MAX_FINGERPRINT_DIRS: int = 8
 
 
 def path_key(path: str) -> str:
@@ -500,6 +514,10 @@ class StatusSnapshot:
     error: str | None = None
     head: HeadInfo | None = None
     tracking: Tracking | None = None
+    # path_key(listed directory) -> directory_fingerprint, taken on the worker
+    # thread just *before* the query ran, so an edit made while it ran still
+    # differs from it at the next poll.
+    fingerprints: dict[str, int] = dataclasses.field(default_factory=dict)
 
     @classmethod
     def build(
@@ -570,15 +588,22 @@ class StatusSnapshot:
             text += " · " + " ".join(parts)
         return text
 
-    def summary_rich(self) -> str:
+    def summary_rich(self, link_color: str | None = None) -> str:
         """Rich text 'git: main · 7b05e612 · 3M 1A 2?' with one link.
 
         The tool name is the link (`vcs:menu`): the label turns a click on it
         into a popup menu of the values worth copying (`copy_entries`). Names
-        are escaped, since a branch may hold '<' or '&'.
+        are escaped, since a branch may hold '<' or '&'. A QLabel paints rich
+        text links with the application palette, not its own, so a themed
+        *link_color* has to travel with the anchor markup.
         """
+        style: str = (
+            f' style="color:{html.escape(link_color, quote=True)}"'
+            if link_color is not None
+            else ""
+        )
         text: str = (
-            f'<a href="vcs:menu">{html.escape(self.kind)}</a>: '
+            f'<a href="vcs:menu"{style}>{html.escape(self.kind)}</a>: '
             f"{html.escape(self.branch)}"
         )
         if self.head is not None:
@@ -766,11 +791,15 @@ def _error_text(result: subprocess.CompletedProcess[bytes]) -> str:
 class VcsStatusProvider(qt.QObject):
     """Async, cached status shared by every explorer tab.
 
-    A request is keyed by (repository root, listed directory): the root alone
-    would let two tabs on different directories overwrite each other's hg
-    'ignored' entries. At most one worker runs per key; a request that
-    arrives meanwhile coalesces into one follow-up run. A result is applied
-    only if no newer request was made since it started.
+    A git request is keyed by its repository root: `git status` answers for
+    the whole working copy whichever directory is listed. An hg request is
+    keyed by (repository root, listed directory), because its 'ignored'
+    query is scoped to the listed directory and the root alone would let two
+    tabs overwrite each other's entries. At most one worker runs per key, and
+    at most MAX_CONCURRENT_QUERIES across all keys (the rest wait in order);
+    a request that arrives meanwhile coalesces into one follow-up run. A
+    result is applied only if no newer request was made since it started.
+    `_running` holds every key that is running *or waiting*.
     """
 
     status_ready = qt.pyqtSignal(str, object)  # key, StatusSnapshot
@@ -788,10 +817,22 @@ class VcsStatusProvider(qt.QObject):
         self._generation: dict[str, int] = {}
         self._running: set[str] = set()
         self._rerun: set[str] = set()
+        self._waiting: list[str] = []
+        self._active: int = 0
+        # key -> {path_key(dir): dir}, most recently requested last
+        self._listing_dirs: dict[str, dict[str, str]] = {}
+        # Live explorers and the key each shows; weak, so a closed tab lets
+        # go of its key without having to say so.
+        self._holders: "weakref.WeakKeyDictionary[Any, str]" = (
+            weakref.WeakKeyDictionary()
+        )
         self._quiet_until: dict[str, float] = {}
         self._finished.connect(self._on_finished)
         self._watcher = qt.QFileSystemWatcher(self)
         self._watcher.directoryChanged.connect(self._on_metadata_changed)
+        # Let go of the '.git'/'.hg' watches while Ex.Co. renames a directory
+        # that contains a repository (see components/watchrelease.py).
+        components.watchrelease.register(self)
         self._watched: dict[str, str] = {}  # watched dir key -> repo root key
         self._debounce = qt.QTimer(self)
         self._debounce.setSingleShot(True)
@@ -801,7 +842,20 @@ class VcsStatusProvider(qt.QObject):
 
     @staticmethod
     def key_for(repo: RepoInfo, listing_dir: str) -> str:
+        if repo.kind == "git":
+            return path_key(repo.root) + "|"
         return path_key(repo.root) + "|" + path_key(listing_dir)
+
+    def hold(self, holder: Any, key: str | None) -> None:
+        """*holder* now shows *key* (None: nothing); a held key is never evicted."""
+        if key is None:
+            self._holders.pop(holder, None)
+        else:
+            self._holders[holder] = key
+
+    def is_running(self, key: str | None) -> bool:
+        """Whether a query for *key* is running or waiting to run."""
+        return key is not None and key in self._running
 
     def cached(self, key: str) -> StatusSnapshot | None:
         return self._cache.get(key)
@@ -817,27 +871,61 @@ class VcsStatusProvider(qt.QObject):
             return None
         key: str = self.key_for(repo, listing_dir)
         self._repos[key] = (repo, listing_dir)
+        directories: dict[str, str] = self._listing_dirs.setdefault(key, {})
+        directories.pop(path_key(listing_dir), None)
+        directories[path_key(listing_dir)] = listing_dir
+        while len(directories) > MAX_FINGERPRINT_DIRS:
+            del directories[next(iter(directories))]
         self._watch(repo)
         self._generation[key] = self._generation.get(key, 0) + 1
         if key in self._running:
-            self._rerun.add(key)
+            if key not in self._waiting:
+                self._rerun.add(key)
         else:
-            self._start(key)
+            self._running.add(key)
+            self._schedule(key)
         return key
+
+    def _schedule(self, key: str) -> None:
+        """Run *key* now if a slot is free, otherwise queue it."""
+        if self._active < MAX_CONCURRENT_QUERIES:
+            self._start(key)
+        else:
+            self._waiting.append(key)
 
     def _start(self, key: str) -> None:
         repo, listing_dir = self._repos[key]
         generation: int = self._generation[key]
         self._running.add(key)
+        self._active += 1
+        previous: StatusSnapshot | None = self._cache.get(key)
+        directories: list[str] = list(self._listing_dirs.get(key, {}).values())
         thread = threading.Thread(
-            target=self._work, args=(key, generation, repo, listing_dir), daemon=True
+            target=self._work,
+            args=(key, generation, repo, listing_dir, directories, previous),
+            daemon=True,
         )
         thread.start()
 
     def _work(
-        self, key: str, generation: int, repo: RepoInfo, listing_dir: str
+        self,
+        key: str,
+        generation: int,
+        repo: RepoInfo,
+        listing_dir: str,
+        directories: list[str] | None = None,
+        previous: "StatusSnapshot | None" = None,
     ) -> None:
+        # The poll baseline is taken here, off the GUI thread and before the
+        # query, skipping what the last answer said is ignored (as the poll
+        # itself does).
+        fingerprints: dict[str, int] = {}
+        for directory in directories or []:
+            fingerprints[path_key(directory)] = directory_fingerprint(
+                directory, ignored_by(previous)
+            )
         snapshot: StatusSnapshot = query_status(repo, listing_dir)
+        snapshot.fingerprints = fingerprints
         try:
             self._finished.emit(key, generation, snapshot)
         except RuntimeError:
@@ -845,21 +933,84 @@ class VcsStatusProvider(qt.QObject):
 
     @qt.pyqtSlot(str, int, object)
     def _on_finished(self, key: str, generation: int, snapshot: Any) -> None:
-        self._running.discard(key)
+        self._active = max(self._active - 1, 0)
         repo, _listing = self._repos[key]
         self._quiet_until[path_key(repo.root)] = time.monotonic() + SELF_EVENT_QUIET_S
         if key in self._rerun:
             self._rerun.discard(key)
-            self._start(key)
+            self._schedule(key)
+        else:
+            self._running.discard(key)
+        while self._waiting and self._active < MAX_CONCURRENT_QUERIES:
+            self._start(self._waiting.pop(0))
         if generation == self._generation.get(key):
-            self._cache[key] = snapshot
+            self._cache.pop(key, None)
+            self._cache[key] = snapshot  # most recently answered last
+            self._evict()
             self.status_ready.emit(key, snapshot)
 
+    def _evict(self) -> None:
+        """Forget the oldest idle keys beyond MAX_CACHED_KEYS.
+
+        Also stops watching the metadata of repositories no remaining key
+        belongs to. A key a live explorer shows (`hold`) is never evicted, so
+        its repository stays watched and a commit in a terminal still
+        refreshes that tab; an evicted key only costs a re-query the next
+        time its directory is listed.
+        """
+        held: set[str] = set(self._holders.values())
+        for key in list(self._cache):
+            if len(self._cache) <= MAX_CACHED_KEYS:
+                break
+            if key in self._running or key in held:
+                continue
+            del self._cache[key]
+            self._repos.pop(key, None)
+            self._generation.pop(key, None)
+            self._listing_dirs.pop(key, None)
+        roots: set[str] = {path_key(repo.root) for repo, _dir in self._repos.values()}
+        for meta_key, root in list(self._watched.items()):
+            if root in roots:
+                continue
+            directories: list[str] = [
+                d for d in self._watcher.directories() if path_key(d) == meta_key
+            ]
+            if directories:
+                self._watcher.removePaths(directories)
+            del self._watched[meta_key]
+            self._quiet_until.pop(root, None)
+
+    def release_watches_under(self, path: str) -> list[str]:
+        """Stop watching the metadata directories on or below *path*."""
+        return components.watchrelease.release_qt_watcher(self._watcher, path)
+
+    def restore_watches(self, directories: list[str]) -> None:
+        components.watchrelease.restore_qt_watcher(self._watcher, directories)
+
     def _watch(self, repo: RepoInfo) -> None:
+        """Watch *repo*'s metadata directory (again, if Qt dropped it).
+
+        Qt silently drops a watched directory that is removed. Re-cloning a
+        repository or re-running 'hg init' re-creates '.git'/'.hg', and
+        '_watched' alone kept claiming the watch, so commits stopped refreshing
+        the explorer. Asking the watcher itself catches that; every listing of
+        the repository calls this.
+        """
         meta: str = repo.meta_dir
-        if path_key(meta) not in self._watched and os.path.isdir(meta):
-            self._watcher.addPath(meta)
-            self._watched[path_key(meta)] = path_key(repo.root)
+        key: str = path_key(meta)
+        watching: bool = key in self._watched and any(
+            path_key(d) == key for d in self._watcher.directories()
+        )
+        if watching or not os.path.isdir(meta):
+            return
+        if not self._watcher.addPath(meta):
+            print(
+                "ExCo: cannot watch '{}'; commits made outside Ex.Co. will not "
+                "refresh the explorer.".format(meta),
+                file=sys.stderr,
+            )
+            return
+        self._watched[key] = path_key(repo.root)
 
     @qt.pyqtSlot(str)
     def _on_metadata_changed(self, directory: str) -> None:
@@ -882,6 +1033,17 @@ class VcsStatusProvider(qt.QObject):
 _provider: VcsStatusProvider | None = None
 
 
+def ignored_by(snapshot: "StatusSnapshot | None") -> Callable[[str], bool] | None:
+    """A fingerprint *skip* predicate: what *snapshot* marks ignored."""
+    if snapshot is None:
+        return None
+
+    def skip(path: str) -> bool:
+        return snapshot.state_for(path) == VcsState.IGNORED
+
+    return skip
+
+
 def provider() -> VcsStatusProvider:
     """The shared provider, created on first use (on the GUI thread)."""
     global _provider
@@ -895,3 +1057,10 @@ def theme_color(theme: dict[str, Any], state: VcsState) -> str:
     block: dict[str, str] = theme.get("vcscolors", {}) or {}
     name: str = state.name.lower()
     return block.get(name, DEFAULT_COLORS[name])
+
+
+def theme_link_color(theme: dict[str, Any]) -> str:
+    """The VCS status link colour, falling back to the active border."""
+    block: dict[str, str] = theme.get("vcscolors", {}) or {}
+    fallback: str = theme["indication"]["activeborder"]
+    return str(block.get("link", fallback))

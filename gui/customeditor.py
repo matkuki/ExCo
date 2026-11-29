@@ -9,6 +9,7 @@ For complete license information of the dependencies, check the 'additional_lice
 import difflib
 import os
 import re
+import sys
 
 import components.actionfilter
 import components.hotspots
@@ -47,6 +48,9 @@ class CustomEditor(BaseEditor):
     savable = constants.CanSave.NO
     embedded = False
     modification_time = None
+    # The file size recorded with 'modification_time' (see
+    # update_document_modification_time).
+    modification_size: int | None = None
     # Fingerprint (hash) of the document content at the latest save point.
     # Compares undo/redo results against the last saved/loaded state so the tab
     # title asterisk is cleared only when content actually matches the file.
@@ -93,6 +97,14 @@ class CustomEditor(BaseEditor):
     """
 
     def __del__(self) -> None:
+        # Run the teardown only once. 'TabWidget._signal_editor_tabclose'
+        # calls '__del__()' explicitly when the tab is closed, and Python
+        # calls it again when the object is collected. Before this guard the
+        # second call repeated the cleanup and emitted 'editor_deleted' a
+        # second time for the same file.
+        if getattr(self, "_teardown_done", False):
+            return
+        self._teardown_done: bool = True
         try:
             # Clean up references
             self.line_list._parent = None  # type: ignore[attr-defined]
@@ -104,7 +116,7 @@ class CustomEditor(BaseEditor):
                 self.cursorPositionChanged.disconnect()
                 self.marginClicked.disconnect()
                 self.linesChanged.disconnect()
-            except:
+            except Exception:
                 pass
             # Clean up namespaces
             self.hotspots = None
@@ -127,7 +139,7 @@ class CustomEditor(BaseEditor):
             # Disengage self from the parent and clean up self
             self.setParent(None)
             self.deleteLater()
-        except:
+        except Exception:
             pass
 
         # Signal file initialization
@@ -174,7 +186,7 @@ class CustomEditor(BaseEditor):
         # Set automatic adjustment of the horizontal scrollbar, if available
         try:
             self.setScrollWidthTracking(True)
-        except:
+        except Exception:
             pass
         # Set tab space indentation width
         self.setTabWidth(settings.get("editor")["tab_width"])
@@ -1968,12 +1980,19 @@ class CustomEditor(BaseEditor):
         """
         Save a document to a file
         """
-        add_monitoring: bool = False
+        # The path the document had before this save (empty: untitled). Used
+        # after a successful write to move this editor's watch reference to a
+        # new path (first save, Save As).
+        previous_path: str = self.save_path
+        # ... and the name and tab text, put back if the write fails: the new
+        # path is adopted before the file is written, so a failed Save As left
+        # the tab claiming a file that was never created (see
+        # _restore_save_location).
+        previous_name: str = self.name
+        previous_tab_text: str = self._own_tab_text()
         if self.save_path == "" or saveas != False:
             # Tab has an empty directory attribute or "SaveAs" was invoked, select file using the QFileDialog
             # Get the filename from the QFileDialog window
-            add_monitoring = True
-
             tab_text = self._parent.tabText(self._parent.indexOf(self))
             temp_save_path = qt.QFileDialog.getSaveFileName(
                 self,
@@ -2012,6 +2031,9 @@ class CustomEditor(BaseEditor):
                     "Line ending has to be a string!",
                     message_type=constants.MessageType.ERROR,
                 )
+                self._restore_save_location(
+                    previous_path, previous_name, previous_tab_text
+                )
                 return False
             target_eol = line_ending
         # Remember the choice for the next save of this document
@@ -2033,11 +2055,23 @@ class CustomEditor(BaseEditor):
                 self.choose_lexer(file_type)
             # Update the settings manipulator with the new file
             self.main_form.settings.update_recent_list(self.save_path)  # type: ignore[union-attr]
-            # Signal file saved to add to PathWatcher if not already monitored
-            if hasattr(self.main_form, "tools"):
-                path_watcher = self.main_form.tools.path_watcher  # type: ignore[union-attr]
-                if self.save_path not in path_watcher.monitored_files:
-                    data.signal_dispatcher.editor_file_saved_as.emit(self.save_path)
+            # Move this editor's watch reference when the document now lives
+            # at a different path (first save of an untitled document, or
+            # Save As). The editor took one reference on its path when it was
+            # created ('editor_initialized') and gives one back for its final
+            # path when it is destroyed ('editor_deleted'), so the reference
+            # on the previous path is released here.
+            #
+            # This used to test 'self.save_path not in monitored_files',
+            # which compared the unixified path with the normalized
+            # (normcase'd, backslashed) entries: on Windows it was always
+            # True, so 'editor_file_saved_as' fired on every plain save, and
+            # the previous path of a Save As was never released.
+            if self._is_new_save_location(previous_path, self.save_path):
+                data.signal_dispatcher.editor_file_saved_as.emit(self.save_path)
+                tools: Any = getattr(self.main_form, "tools", None)
+                if previous_path and tools is not None:
+                    tools.pathwatcher_remove(previous_path)
             # Let the tree explorers refresh their VCS state: an in-place
             # overwrite changes neither the directory nor the repository
             # metadata, so nothing else would notice the edit.
@@ -2045,7 +2079,8 @@ class CustomEditor(BaseEditor):
                 data.signal_dispatcher.editor_file_saved.emit(self.save_path)
             return True
         else:
-            # Saving has failed
+            # Saving has failed: the document keeps the path it had.
+            self._restore_save_location(previous_path, previous_name, previous_tab_text)
             error_message = "Error while trying to write file to disk:\n"
             error_message += str(save_result)
             self.main_form.display.repl_display_message(  # type: ignore[union-attr]
@@ -2055,6 +2090,50 @@ class CustomEditor(BaseEditor):
                 "Saving to file failed, check path and disk space!"
             )
             return False
+
+    def _restore_save_location(
+        self, previous_path: str, previous_name: str, previous_tab_text: str
+    ) -> None:
+        """Undo a Save As whose write did not happen.
+
+        Puts back the path, the name and the tab text the document had before
+        'save_document' adopted the path chosen in the dialog. The document
+        stays modified, and its watch reference stays on the previous path.
+        """
+        if self.save_path == previous_path:
+            return
+        self.save_path = previous_path
+        self.name = previous_name
+        index_of: Any = getattr(self._parent, "indexOf", None)
+        set_text: Any = getattr(self._parent, "setTabText", None)
+        index: int = index_of(self) if index_of is not None else -1
+        if index != -1 and set_text is not None:
+            set_text(index, previous_tab_text)
+
+    def _own_tab_text(self) -> str:
+        """This editor's tab text ("" when its parent is no tab widget)."""
+        index_of: Any = getattr(self._parent, "indexOf", None)
+        tab_text: Any = getattr(self._parent, "tabText", None)
+        if index_of is None or tab_text is None:
+            return ""
+        index: int = index_of(self)
+        return tab_text(index) if index != -1 else ""
+
+    @staticmethod
+    def _is_new_save_location(previous_path: str, current_path: str) -> bool:
+        """True if a save wrote the document somewhere other than before.
+
+        Compares normalized paths, so a Save As onto the same file under a
+        different spelling ('C:/a.txt' vs 'c:\\A.TXT' on Windows) is not a
+        new location.
+        """
+        if not current_path:
+            return False
+        if not previous_path:
+            return True
+        return functions.normalize_path(previous_path) != functions.normalize_path(
+            current_path
+        )
 
     def refresh_lexer(self) -> None:
         """
@@ -2205,8 +2284,12 @@ class CustomEditor(BaseEditor):
     def update_document_modification_time(self) -> None:
         if self.save_path is None:
             return
-        # Store the modification time
-        self.modification_time = os.path.getmtime(self.save_path)
+        # Store the modification time, and the size next to it: together they
+        # let 'Tools._change_already_known' skip the watcher echo of a save
+        # without re-reading the whole file.
+        info: os.stat_result = os.stat(self.save_path)
+        self.modification_time = info.st_mtime
+        self.modification_size = info.st_size
 
     @staticmethod
     def _normalize_line_endings(text: str) -> str:
@@ -2271,10 +2354,35 @@ class CustomEditor(BaseEditor):
                 "Document has no file on disk!", 3000
             )
             return
+        # Take the file's mtime *before* reading it, and record exactly this
+        # value in every branch below. It describes the text that is about to
+        # be read. The mtime used to be taken again at the end, after the
+        # "Reload anyway?" dialog: a change made while the dialog was open
+        # then got the newer mtime recorded against the older text that was
+        # applied, so neither the mtime poll nor the watcher (see
+        # 'Tools._change_already_known') ever reloaded it. If the file changes
+        # between this stat and the read below, the newer text is read under
+        # the older mtime, and the next poll merely re-reads identical text.
+        disk_mtime: float | None
+        disk_size: int | None
+        try:
+            disk_info: os.stat_result = os.stat(self.save_path)
+            disk_mtime = disk_info.st_mtime
+            disk_size = disk_info.st_size
+        except OSError:
+            disk_mtime = None
+            disk_size = None
         # Open the file and read the contents
         try:
             disk_file_text = functions.read_file_to_string(self.save_path)
-        except:
+        except (OSError, UnicodeError, ValueError) as error:
+            # P2-4 fix (Autor: OpenCode / Big Pickle): only file/decoding
+            # failures mean "cannot reload"; other exceptions must not be
+            # swallowed behind a generic status message.
+            print(
+                f"ExCo: cannot reload '{self.save_path}': {error}",
+                file=sys.stderr,
+            )
             self.main_form.display.write_to_statusbar("Error reloading file!", 3000)  # type: ignore[union-attr]
             return
         if disk_file_text is None:
@@ -2292,10 +2400,9 @@ class CustomEditor(BaseEditor):
         if self._normalize_line_endings(disk_file_text) == self._normalize_line_endings(
             self.text()
         ):
-            try:
-                self.modification_time = os.path.getmtime(self.save_path)
-            except OSError:
-                pass
+            if disk_mtime is not None:
+                self.modification_time = disk_mtime
+                self.modification_size = disk_size
             return
         # Check the file status
         if self.save_status == constants.FileStatus.MODIFIED:
@@ -2307,12 +2414,13 @@ class CustomEditor(BaseEditor):
             )
             reply = YesNoDialog.question(reload_message)
             if reply == constants.DialogResult.No.value:
-                # Cancel tab file reloading. Acknowledge the disk version so the
-                # mtime-based poller does not re-prompt on every tick.
-                try:
-                    self.modification_time = os.path.getmtime(self.save_path)
-                except OSError:
-                    pass
+                # Cancel tab file reloading. Acknowledge the version the user
+                # was asked about so the mtime-based poller does not re-prompt
+                # on every tick; a change made while the dialog was open has a
+                # different mtime and is offered again.
+                if disk_mtime is not None:
+                    self.modification_time = disk_mtime
+                    self.modification_size = disk_size
                 return
         # Check if the name of the document is valid
         if self.name == "" or self.name is None:
@@ -2326,9 +2434,12 @@ class CustomEditor(BaseEditor):
         # Restore saved cursor position
         self.setCursorPosition(temp_position[0], temp_position[1])
         self.setFirstVisibleLine(first_visible_line)
-        # Reset text changed indication
+        # Reset text changed indication. 'reset_text_changed' stores a fresh
+        # mtime, so put back the one that belongs to the applied text.
         self.reset_text_changed()
-        self.modification_time = os.path.getmtime(self.save_path)
+        if disk_mtime is not None:
+            self.modification_time = disk_mtime
+            self.modification_size = disk_size
 
     def copy(self) -> None:
         super().copy()
@@ -2338,7 +2449,12 @@ class CustomEditor(BaseEditor):
             cb.clear(mode=cb.Mode.Clipboard)
             cb.setText(selected_text, mode=cb.Mode.Clipboard)
 
-    def copy_self(self, new_editor: CustomEditor | None) -> None:
+    # The annotation is a string because it names the class being defined.
+    # Unquoted, it only worked on Python 3.14+ (lazy annotations, PEP 649);
+    # Python 3.10-3.13 evaluate it when the 'def' runs, before 'CustomEditor'
+    # exists, so importing this module raised NameError, contradicting the
+    # documented "Python 3.10 or higher".
+    def copy_self(self, new_editor: "CustomEditor | None") -> None:
         """Copy everything needed from self to the destination editor"""
         if new_editor is None:
             return

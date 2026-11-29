@@ -9,6 +9,7 @@ For complete license information of the dependencies, check the 'additional_lice
 from typing import Any
 
 import uuid
+import weakref
 import qt
 import data
 import settings
@@ -17,16 +18,33 @@ from gui.stylesheets import *
 
 
 class Menu(qt.QMenu):
-    menu_cache: dict[uuid.UUID, "Menu"] = {}
+    # Every live Menu, so 'update_styles' can restyle them all (e.g. after
+    # the menu font setting changes).
+    #
+    # The values are *weak* references. With a plain dict the cache held a
+    # strong reference to every Menu ever made, so none of them could be
+    # freed: a menu built per right-click (tab bar, tree, markdown viewer,
+    # ...) piled up for the whole session, and '__del__' below could never
+    # run. Menus with a Qt parent are kept alive by sip for as long as the
+    # parent owns them, so they stay in the cache and keep being restyled.
+    # A menu detached with 'setParent(None)' and dropped (the pattern the
+    # per-right-click menus use) is now collected and leaves the cache
+    # automatically.
+    menu_cache: "weakref.WeakValueDictionary[uuid.UUID, Menu]" = (
+        weakref.WeakValueDictionary()
+    )
     _id: uuid.UUID
 
     @staticmethod
     def update_styles() -> None:
         delete_list: list[uuid.UUID] = []
-        for k, v in Menu.menu_cache.items():
+        # Iterate over a snapshot: restyling can run Python code that drops
+        # the last reference to a menu, and a WeakValueDictionary must not
+        # change size while it is being iterated.
+        for k, v in list(Menu.menu_cache.items()):
             try:
                 v.update_style()
-            except:
+            except Exception:
                 delete_list.append(k)
         for d in delete_list:
             Menu.menu_cache.pop(d, None)

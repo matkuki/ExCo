@@ -771,12 +771,21 @@ def parse_nim_tags(text: str) -> Dict[str, List[Dict[str, Any]]]:
 
 def parse_nim_file(file_path: str) -> Dict[str, List[Dict[str, Any]]]:
     try:
-        command: list[str] = ["ntagger", "--private", file_path]
-
+        # Find 'ntagger' in the bundled 'resources/programs' directory first,
+        # then on the normal PATH. The search path is passed to
+        # 'shutil.which' and the executable is run by its full path. The old
+        # code prepended the programs directory to the *process-wide*
+        # 'os.environ["PATH"]' on every call, so PATH grew by one entry per
+        # Nim parse, and every child process Ex.Co. starts (terminals, ctags,
+        # ruff, ...) inherited the bloated value.
         programs_path = os.path.normpath(
             os.path.join(data.resources_directory, "programs")
         )
-        os.environ["PATH"] = programs_path + os.pathsep + os.environ.get("PATH", "")
+        search_path: str = programs_path + os.pathsep + os.environ.get("PATH", "")
+        ntagger: str | None = shutil.which("ntagger", path=search_path)
+        if ntagger is None:
+            raise FileNotFoundError("ntagger")
+        command: list[str] = [ntagger, "--private", file_path]
 
         result: subprocess.CompletedProcess[str] = subprocess.run(
             command,
@@ -784,6 +793,9 @@ def parse_nim_file(file_path: str) -> Dict[str, List[Dict[str, Any]]]:
             text=True,
             check=True,
             encoding="utf-8",
+            # Only the child sees the extended PATH, exactly as before, but
+            # Ex.Co.'s own environment is left alone.
+            env={**os.environ, "PATH": search_path},
         )
 
         # The formatted output is in stdout

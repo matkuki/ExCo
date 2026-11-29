@@ -81,29 +81,34 @@ def clipboard() -> qt.QClipboard:
     return application.clipboard()
 
 
+URI_LIST_FORMAT: str = "text/uri-list"
+
+
 def _mime_data() -> qt.QMimeData | None:
-    """The mime data of the system clipboard, or None when it is empty."""
+    """The mime data of the system clipboard when it holds files, else None.
+
+    `hasUrls()` only lists the formats, so it is asked first: reading the
+    payload of every format (a screenshot, a large copied text, or a
+    delayed-rendering owner such as a spreadsheet, which renders each format
+    on request) made every context menu wait for data it never used.
+    """
     mime: qt.QMimeData | None = clipboard().mimeData()
     if mime is None:
         return None
-    if not _has_payload(mime) or not mime.hasUrls():
+    if not mime.hasUrls() or not _has_payload(mime):
         return None
     return mime
 
 
 def _has_payload(mime: qt.QMimeData) -> bool:
-    """Whether the clipboard's mime data carries anything.
+    """Whether the clipboard's file list actually carries anything.
 
     An empty mime data object still reports its formats, so a clipboard
-    that was emptied would otherwise look like a copied text."""
-    formats: list[str] = mime.formats()
-    if not formats:
-        return False
-    for format in formats:
-        payload: Any = mime.data(format)
-        if len(bytes(payload)) > 0:
-            return True
-    return False
+    that was emptied would otherwise look like it held files. Only the uri
+    list is read -- never the other formats, whatever their size. The caller
+    has already checked `hasUrls()`, which is `hasFormat("text/uri-list")`."""
+    payload: Any = mime.data(URI_LIST_FORMAT)
+    return len(bytes(payload)) > 0
 
 
 def _is_move(mime: qt.QMimeData) -> bool:

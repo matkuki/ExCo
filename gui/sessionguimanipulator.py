@@ -90,13 +90,12 @@ class SessionGuiManipulator(qt.QWidget):
     """
     GUI object for easier user editing of sessions
 
-    The tab widget itself is a plain container holding a filter bar, a
-    QTreeView and a footer bar, because the bars cannot live inside the tree: a
+    The tab widget itself is a plain container holding a top action bar, a
+    filter bar and a QTreeView, because the bars cannot live inside the tree: a
     QAbstractScrollArea keeps owning its own viewport even after a QLayout is
     installed on it, so a child laid out in that layout is centred over the
-    scrollable area rather than reserved a strip at the bottom. The container's
-    QVBoxLayout gives the tree the remaining height and pins the two bars
-    flush above and below it.
+    scrollable area rather than reserved a strip. The container's QVBoxLayout
+    gives the tree the remaining height and pins both bars flush above it.
     """
 
     class SessionItem(qt.QStandardItem):
@@ -120,7 +119,7 @@ class SessionGuiManipulator(qt.QWidget):
     tree_menu: Any = None
     edit_flag: bool = False
     _parent: Any = None
-    # Icons, all set in __init__ before the tree model or the footer needs
+    # Icons, all set in __init__ before the tree model or the action bar needs
     # them, hence no None default here.
     node_icon_group: qt.QIcon
     node_icon_session: qt.QIcon
@@ -141,7 +140,7 @@ class SessionGuiManipulator(qt.QWidget):
             # Clean up self
             self.setParent(None)
             self.deleteLater()
-        except:
+        except Exception:
             pass
 
     def __init__(self, parent: Any, main_form: Any) -> None:
@@ -154,7 +153,7 @@ class SessionGuiManipulator(qt.QWidget):
         # `tab.internals` without checking (thebox.get_id, mainwindow
         # update_icon, view.update_tab_widget, tabwidget.update_corner_widget,
         # thesquid.restyle_corner_button_icons). Only add_corner_button was
-        # used from here, and that moved to the footer bar.
+        # used from here, and that moved to the top action bar.
         self.internals = components.internals.Internals(parent=self, tab_widget=parent)
         # Store the reference to the parent TabWidget from the "forms" module
         self._parent = parent
@@ -167,7 +166,7 @@ class SessionGuiManipulator(qt.QWidget):
         # Store name of self
         self.name = "Session editing tree display"
         # Create the tree display that holds the sessions. It is a child of
-        # this container so that the filter and footer bars can sit around it.
+        # this container so that the filter and action bars can sit above it.
         self.tree: SessionTree = SessionTree(self)
         self.tree.setFont(settings.get_current_font())
         # Enable node expansion on double click
@@ -201,17 +200,18 @@ class SessionGuiManipulator(qt.QWidget):
         delegate = self.tree.itemDelegate()
         assert delegate is not None
         delegate.closeEditor.connect(self.__item_editing_closed)
-        # Right click context menu, carrying the same actions as the footer
+        # Right click context menu, carrying the same actions as the top bar
         self.tree.setContextMenuPolicy(qt.Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self.__show_context_menu)
         # Initialize the currently edited item reference
         self.__edit_item: SessionGuiManipulator.SessionItem | None = None
         # Whether a deferred refresh is already queued (see __schedule_refresh)
         self._refresh_pending = False
-        # Assemble the container: filter bar on top, then the tree, then the
-        # footer bar underneath
+        # Assemble the container: the action bar on top, then the filter bar
+        # and the tree, matching the tree explorer's layout
         self.main_layout: qt.QVBoxLayout = qt.QVBoxLayout()
         self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
         self.setLayout(self.main_layout)
         self.main_layout.addWidget(self.filter_bar)
         self.main_layout.addWidget(self.tree)
@@ -739,7 +739,7 @@ class SessionGuiManipulator(qt.QWidget):
             selected_item.setEditable(True)
             selected_item.name = selected_item.text()
             self.__start_editing_item(selected_item)
-            # Lock the footer buttons for the duration of the edit. This has to
+            # Lock the action-bar buttons for the duration of the edit. This has to
             # stay inside the branch above: a row that no editor is opened for
             # would otherwise never get a closeEditor to clear the lock.
             self.edit_flag = True
@@ -862,11 +862,11 @@ class SessionGuiManipulator(qt.QWidget):
 
     def _create_footer(self) -> None:
         """
-        Create the footer bar that carries the session actions.
+        Create the top action bar that carries the session actions.
 
-        Laid out and styled to match the text differ's footer exactly: the
-        same 28px height, the same margins and spacing, the same flat
-        action buttons and the same thin separators between button groups.
+        Laid out and styled to match the other widget status bars: the same
+        28px height, the same margins and spacing, the same flat action
+        buttons and the same thin separators between button groups.
         """
         self.footer: qt.QWidget = qt.QWidget(self)
         self.footer.setObjectName("session_editor_footer")
@@ -905,12 +905,14 @@ class SessionGuiManipulator(qt.QWidget):
             "Remove the selected session/group",
             self.remove_item,
         )
-        self.main_layout.addWidget(self.footer)
+        # Match the tree explorer: the action bar sits above the filter and
+        # tree, even though the widget keeps its historical "footer" name.
+        self.main_layout.insertWidget(0, self.footer)
 
     def _add_footer_button(
         self, icon: qt.QIcon, tooltip: str, function: Callable[[], Any]
     ) -> None:
-        """Add a flat, icon-only action button to the footer bar."""
+        """Add a flat, icon-only action button to the top bar."""
         button = qt.QPushButton(self.footer)
         button.setObjectName("session_editor_action_button")
         button.setIcon(icon)
@@ -921,7 +923,7 @@ class SessionGuiManipulator(qt.QWidget):
         self._footer_buttons.append(button)
 
     def _make_vline(self) -> None:
-        """Add a thin vertical separator to the footer bar."""
+        """Add a thin vertical separator to the top bar."""
         line = qt.QWidget(self.footer)
         line.setObjectName("session_editor_vline")
         line.setFixedWidth(1)
@@ -929,7 +931,7 @@ class SessionGuiManipulator(qt.QWidget):
 
     def _apply_footer_theme(self, theme: dict[str, Any]) -> None:
         """
-        Style the footer bar with the colours of the active theme.
+        Style the top bar with the colours of the active theme.
 
         The differ derives its three badges from the diff accent colours;
         the sessions have no equivalent, so only the neutral bar, the button
@@ -943,7 +945,7 @@ class SessionGuiManipulator(qt.QWidget):
             """
 #session_editor_footer {{
     background-color: {};
-    border-top: 1px solid {};
+    border-bottom: 1px solid {};
 }}
 QPushButton#session_editor_action_button {{
     background: transparent;
@@ -987,7 +989,7 @@ QWidget#session_editor_vline {{
         """
         Build the context menu for a right click at *index*.
 
-        This mirrors the footer bar, restricted to what makes sense where
+        This mirrors the top action bar, restricted to what makes sense where
         the click landed: the background of the tree offers the two creation
         actions, an item offers the actions that apply to it, and a group
         also offers the creation actions, which fill that group. Overwrite is
@@ -1038,7 +1040,7 @@ QWidget#session_editor_vline {{
         """
         Move the selection onto the item that was right clicked.
 
-        The context menu triggers the very same handlers the footer bar
+        The context menu triggers the very same handlers the top action bar
         does, and those act on the current selection, so without this a
         right click would edit or remove whatever happened to be selected
         before. A click on the background clears the selection instead, so

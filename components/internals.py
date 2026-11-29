@@ -73,7 +73,7 @@ class Internals:
     def update_icon(self, obj: Any) -> None:
         try:
             self.__tab_widget.parent()
-        except:
+        except Exception:
             traceback.print_exc()
             self.__del__()
             return
@@ -98,7 +98,7 @@ class Internals:
         if self.corner_groupbox is not None:
             try:
                 self.__tab_widget.parent()
-            except:
+            except Exception:
                 self.__del__()
                 return None
             tab_widget = self.__tab_widget
@@ -134,7 +134,7 @@ class Internals:
     ) -> int | None:
         try:
             self.__tab_widget.parent()
-        except:
+        except Exception:
             self.__del__()
             return None
         # Create the group box for buttons if needed
@@ -143,7 +143,7 @@ class Internals:
         if self.corner_groupbox is not None:
             try:
                 layout = self.corner_groupbox.layout()
-            except:
+            except Exception:
                 reinit = True
         if self.corner_groupbox is None or reinit == True:
             self.corner_groupbox = qt.QGroupBox(self.__tab_widget)
@@ -223,5 +223,5 @@ class Internals:
             tab_widget.setCornerWidget(self.corner_groupbox)
             self.corner_groupbox.show()
             self.corner_groupbox.setStyleSheet("QGroupBox {border: 0px;}")
-        except:
+        except Exception:
             pass

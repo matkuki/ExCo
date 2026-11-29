@@ -832,6 +832,11 @@
       "bold": false,
       "background": "#ff3465a4"
     },
+    "instanceproperty": {
+      "color": "#ffeeeeec",
+      "bold": false,
+      "background": "#ff3465a4"
+    },
     "idselector": {
       "color": "#ff74ccf4",
       "bold": false,
@@ -2221,7 +2226,8 @@
     "added": "#8ae234",
     "deleted": "#ff5555",
     "untracked": "#ffffff",
-    "ignored": "#b4c7dc"
+    "ignored": "#b4c7dc",
+    "link": "#cfe9ff"
   },
   "yesnodialog-background": "#ff3b82c4",
   "yesnodialog-edge": "#ffe6e6e6"

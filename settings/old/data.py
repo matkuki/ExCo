@@ -43,7 +43,7 @@ try:
     from PyQt5.QtWidgets import *
 
     PYQT_MODE = 5
-except:
+except Exception:
     import PyQt4.Qsci
     import PyQt4.QtCore
     import PyQt4.QtGui
@@ -67,7 +67,7 @@ Compatibility mode test for PyQt versions lower than 4.11
 try:
     PyQt.Qsci.QsciLexerCoffeeScript
     compatibility_mode = False
-except:
+except Exception:
     compatibility_mode = True
 
 
@@ -206,7 +206,7 @@ application_directory = file_directory
 # Home directory
 try:
     home_directory = os.path.realpath(str(pathlib.Path.home())).replace("\\", "/")
-except:
+except Exception:
     home_directory = os.path.expanduser("~")
 # Global string with the resources directory
 resources_directory = os.path.join(application_directory, "resources").replace("\\", "/")

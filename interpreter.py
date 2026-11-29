@@ -16,10 +16,10 @@ import subprocess
 import sys
 import threading
 import traceback
+from typing import Any
 
 import data
 import settings
-import hy
 
 import constants
 
@@ -42,10 +42,9 @@ class CustomInterpreter(code.InteractiveInterpreter):
         "itertools",
         "inspect",
         "collections",
-        "PyQt4.QtCore",
-        "PyQt4.QtGui",
-        "PyQt4.Qsci",
-        "global_module",
+        # The PyQt4 modules and 'global_module' that used to be listed here do
+        # not exist (PyQt6 is the only supported binding), so every REPL start
+        # ran four failing imports and silently discarded the errors.
     ]
     # Not None if an exception occurs during the eval_command function
     eval_error = None
@@ -93,16 +92,31 @@ class CustomInterpreter(code.InteractiveInterpreter):
             ),
             r"form.get_tab_by_indication().lines()",
         ),
+        # Two bugs used to make this shortcut dead:
+        #   - '.format(re_escape_sequence)' sat *inside* the raw string, so the
+        #     pattern demanded that literal text after the name and never
+        #     matched;
+        #   - the editor has no 'find_and_highlight' method; 'highlight_text'
+        #     (text, case_sensitive, regular_expression) is the one that
+        #     highlights every match.
         find_and_highlight=(
-            r"(?<!\.)(?<!{:s})find_and_highlight.format(re_escape_sequence)",
-            r"form.get_tab_by_indication().find_and_highlight",
+            r"(?<!\.)(?<!{:s})find_and_highlight".format(re_escape_sequence),
+            r"form.get_tab_by_indication().highlight_text",
         ),
         clear_highlights=(r"^clear_highlights$", r"clear_highlights()"),
         undo=(r"^undo\(\)$|^undo$", r"form.get_tab_by_indication().undo()"),
         redo=(r"^redo\(\)$|^redo$", r"form.get_tab_by_indication().redo()"),
         terminal=(r"^show_terminal$", r"show_terminal()"),
         get_cwd=(r"^get_cwd\(\)$|^get_cwd$", r"get_cwd()"),
-        set_cwd=(r"^set_cwd\(\)$|^set_cwd$", r"set_cwd()"),
+        # 'set_cwd' needs a directory ('MainWindow.set_cwd(directory)'). The
+        # bare 'set_cwd' / 'set_cwd()' used to be rewritten to 'set_cwd()',
+        # which always raised TypeError, so it now prints the usage instead.
+        # 'set_cwd("some/dir")' never matches this pattern and works as
+        # before. The key stays so the REPL still autocompletes the name.
+        set_cwd=(
+            r"^set_cwd\(\)$|^set_cwd$",
+            r"""echo("Usage: set_cwd('<directory>')")""",
+        ),
         update_cwd=(r"^update_cwd\(\)$|^update_cwd$", r"update_cwd()"),
         open_cwd=(r"^open_cwd\(\)$|^open_cwd$", r"open_cwd()"),
         append=(r"^append\(", r"form.get_tab_by_indication().append_to_lines("),
@@ -127,25 +141,32 @@ class CustomInterpreter(code.InteractiveInterpreter):
             r"^redo_all\(\)$|^redo_all$",
             r"form.get_tab_by_indication().redo_all()",
         ),
+        # The editor has no 'indent_with_tabs' method, so both shortcuts used
+        # to raise AttributeError. QScintilla's 'setIndentationsUseTabs' is
+        # what the editor itself uses to switch the indentation character
+        # (see CustomEditor).
         indent_with_tabs=(
             r"^indent_with_tabs\(\)$|^indent_with_tabs$",
-            r"form.get_tab_by_indication().indent_with_tabs(True)",
+            r"form.get_tab_by_indication().setIndentationsUseTabs(True)",
         ),
         indent_with_spaces=(
             r"^indent_with_spaces\(\)$|^indent_with_spaces$",
-            r"form.get_tab_by_indication().indent_with_tabs()",
+            r"form.get_tab_by_indication().setIndentationsUseTabs(False)",
         ),
         tabs_to_spaces=(
             r"^tabs_to_spaces\(\)$|^tabs_to_spaces$",
             r"form.get_tab_by_indication().tabs_to_spaces()",
         ),
+        # The editor methods are 'edge_marker_show' / 'edge_marker_hide'; the
+        # 'show_edge_marker()' / 'hide_edge_marker()' these used to call do
+        # not exist, so both shortcuts raised AttributeError.
         show_edge_marker=(
             r"^show_edge_marker\(\)$|^show_edge_marker$",
-            r"form.get_tab_by_indication().show_edge_marker()",
+            r"form.get_tab_by_indication().edge_marker_show()",
         ),
         hide_edge_marker=(
             r"^hide_edge_marker\(\)$|^hide_edge_marker$",
-            r"form.get_tab_by_indication().hide_edge_marker()",
+            r"form.get_tab_by_indication().edge_marker_hide()",
         ),
         reload_file=(
             r"^reload_file|^reload_file\(\)",
@@ -246,29 +267,54 @@ class CustomInterpreter(code.InteractiveInterpreter):
             )
             # Remove the literal sequences from the command
             filtered_command = filtered_command.replace(self.re_escape_sequence, "")
-            # Execute the filtered command string with the custom InteractiveInterpreter
-            # First try to evaluate the command string, to see if it's an expression
+            # Execute the filtered command string with the custom
+            # InteractiveInterpreter. First find out whether the command is an
+            # expression, by *compiling* it in 'eval' mode: only a
+            # SyntaxError means "not an expression, run it as statements".
+            #
+            # The old code did 'eval(...)' inside a bare 'except:' and fell
+            # back to 'exec' on *any* error, including a runtime error raised
+            # *by* the expression. An expression with side effects that then
+            # failed therefore ran twice (e.g. a user function that edited the
+            # document and then raised edited it twice), and the bare except
+            # also swallowed KeyboardInterrupt.
             try:
-                # Try to EVALUATE the command
-                eval_return = eval(filtered_command, self.locals)
-                if display_action == True:
-                    self.repl_print(eval_return)
-                return None
-            except:
-                # EXECUTE
+                compiled_expression = compile(filtered_command, "<repl>", "eval")
+            except SyntaxError:
+                # Statements (assignments, imports, loops, ...): EXECUTE
                 self.eval_error = None
                 # Execute and return the error message
                 return self._custom_runcode(filtered_command)
+            # An expression: EVALUATE it exactly once
+            try:
+                eval_return = eval(compiled_expression, self.locals)
+            except SystemExit:
+                # 'quit' / 'exit' end the application, as before
+                raise
+            except Exception:
+                # Report the expression's own error (same traceback format
+                # as the exec path) instead of executing it a second time
+                return self._custom_showtraceback()
+            if display_action == True:
+                self.repl_print(eval_return)
+            return None
         except Exception as ex:
             return "REPL evaluation error!"
 
     def eval_command_hy(self, command, display_action=True):
         try:
+            # Hy is imported on first use: it costs ~30 ms at startup.
+            import hy
+
             eval_return = hy.eval(hy.read_many(command), self.locals)
             if display_action == True and eval_return is not None:
                 self.repl_print(eval_return)
             return None
-        except:
+        except SystemExit:
+            # Same as the Python path (see '_custom_runcode'): quit/exit end
+            # the application. The old bare 'except:' reported them as errors.
+            raise
+        except Exception:
             return self._custom_showtraceback()
 
     def _custom_runcode(self, code):
@@ -283,7 +329,7 @@ class CustomInterpreter(code.InteractiveInterpreter):
             exec(code, self.locals)
         except SystemExit:
             raise
-        except:
+        except Exception:
             return self._custom_showtraceback()
 
     def _custom_showtraceback(self):
@@ -348,39 +394,78 @@ class CustomInterpreter(code.InteractiveInterpreter):
         """
         self.locals = {}
 
-    def run_cmd_process(self, command, show_console=True, output_to_repl=False):
+    def _run_commands_in_thread(self, commands: list[str]) -> None:
+        """Evaluate generated commands off the GUI thread."""
+
+        def threaded_function(command_list: list[str]) -> None:
+            for command in command_list:
+                # P0-5 fix (Autor: OpenCode / Big Pickle): do not ask
+                # eval_command to write to the REPL widget from this worker;
+                # print goes to the locked, redirected output log instead.
+                result = self.eval_command(command, display_action=False)
+                if result is not None:
+                    print(result)
+                    return
+
+        thread = threading.Thread(target=threaded_function, args=(commands,))
+        thread.start()
+
+    def run_cmd_process(
+        self, command: str, show_console: bool = True, output_to_repl: bool = False
+    ) -> None:
         """
-        Function for running a command line process and return the result
+        Run a command-line process in the background (see
+        '_run_commands_in_thread').
+
+        How the user's command reaches the generated code:
+            The process is started by small Python source lines that
+            'eval_command' runs on a worker thread. The user's 'command' used
+            to be pasted *between hand-written quotes* in that source, so a
+            quote in the command (e.g. 'r: echo it\'s') broke the generated
+            line with a SyntaxError, or ended the string early and ran the
+            rest as Python code. Backslashes were also read as escape
+            sequences ('dir C:\\temp' contained a TAB). Now every argument
+            value (the command string, or the argument list) is built here in
+            Python first and embedded with 'repr()', which always yields a
+            valid literal of exactly that value. The values themselves are
+            the same ones the old templates produced for a command without
+            special characters, so the shell and terminal behaviour is
+            unchanged. Running the command through a shell is intended: it
+            is a shell command the user typed.
         """
         # Check what is the current OS
         if data.platform == "Windows":
             if show_console == True:
-                # Double quotes have to be handled differently on Windows (don't know about Linux yet)
+                # Double quotes have to be handled differently on Windows:
+                # with a quote in the command the whole line goes to 'start'
+                # as one string; otherwise as an argument list, so that
+                # '& pause' runs inside the new console window.
                 if '"' in command:
-                    process_commands = [
-                        "command = 'start cmd.exe /c {:s} & pause'".format(command),
-                        "subprocess.Popen(command, shell=True)",
-                    ]
+                    console_command: Any = "start cmd.exe /c {:s} & pause".format(
+                        command
+                    )
                 else:
-                    process_commands = [
-                        "subprocess.Popen(['start', 'cmd.exe', '/c', '"
-                        + command
-                        + " & pause'], shell=True)"
+                    console_command = [
+                        "start",
+                        "cmd.exe",
+                        "/c",
+                        "{:s} & pause".format(command),
                     ]
+                process_commands = [
+                    "subprocess.Popen({!r}, shell=True)".format(console_command),
+                ]
             else:
+                options = "startupinfo=startupinfo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True"
+                # Double quotes have to be handled differently on Windows
+                # (see the show_console branch above)
+                if '"' in command:
+                    hidden_command: Any = "start cmd.exe /c {:s}".format(command)
+                else:
+                    hidden_command = ["start", "cmd.exe", "/c", command]
+                sub_call = "subprocess.Popen({!r}, {:s})".format(
+                    hidden_command, options
+                )
                 if output_to_repl == True:
-                    options = "startupinfo=startupinfo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True"
-                    # Double quotes have to be handled differently on Windows (don't know about Linux yet)
-                    if '"' in command:
-                        sub_call = (
-                            "subprocess.Popen('start cmd.exe /c {:s}', {:s})".format(
-                                command, options
-                            )
-                        )
-                    else:
-                        sub_call = 'subprocess.Popen(["start", "cmd.exe", "/c", "{:s}"], {:s})'.format(
-                            command, options
-                        )
                     process_commands = [
                         "startupinfo = subprocess.STARTUPINFO()",
                         "startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW",
@@ -389,18 +474,6 @@ class CustomInterpreter(code.InteractiveInterpreter):
                         "print(output)",
                     ]
                 else:
-                    options = "startupinfo=startupinfo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True"
-                    # Double quotes have to be handled differently on Windows (don't know about Linux yet)
-                    if '"' in command:
-                        sub_call = (
-                            "subprocess.Popen('start cmd.exe /c {:s}', {:s})".format(
-                                command, options
-                            )
-                        )
-                    else:
-                        sub_call = 'subprocess.Popen(["start", "cmd.exe", "/c", "{:s}"], {:s})'.format(
-                            command, options
-                        )
                     """
                     'THE THIRD LINE HAS TO CONTAIN MORE THAN JUST sub_call! Otherwise the python
                     interpreter crashes! Don't know why yet.
@@ -413,82 +486,49 @@ class CustomInterpreter(code.InteractiveInterpreter):
                         ),
                     ]
 
-                # Create a function that will evaluate commands in the new thread
-                def threaded_function(commands):
-                    # Run the commands sequentially and check the result
-                    for command in commands:
-                        result = self.eval_command(command)
-                        if result != None:
-                            # This runs in a background thread, so log the
-                            # error instead of touching the GUI directly;
-                            # output_redirect() persists it to the log file.
-                            print(result)
-                            return
-
-                # Start the new thread
-                thread = threading.Thread(
-                    target=threaded_function, args=(process_commands,)
-                )
-                thread.start()
+                # P0-5 fix (Autor: OpenCode / Big Pickle): run the generated
+                # commands in the background with display_action disabled;
+                # eval_command must not write to the REPL from a worker thread.
+                self._run_commands_in_thread(process_commands)
                 return
         else:
             # GNU/Linux (Lubuntu tested)
             if show_console == True:
-                if settings.get("terminal") == "x-terminal-emulator":
+                end_delimiter_string = "-------------------------"
+                end_message_string = "Press ENTER to continue ..."
+                terminal: str = settings.get("terminal")
+                # The script the terminal runs: the command, a delimiter line,
+                # then a Python prompt that keeps the window open.
+                terminal_script = "{:s};echo {:s};python3 -c 'input(\"{:s}\")'".format(
+                    command, end_delimiter_string, end_message_string
+                )
+                if terminal == "x-terminal-emulator":
                     # LXTerminal
-                    end_delimiter_string = "-------------------------"
-                    end_message_string = "Press ENTER to continue ..."
-                    process_commands = [
-                        """subprocess.Popen(
-                                ["{:s}","-l","-e","{:s};echo {:s};python3 -c 'input(\\"{:s}\\")'"]
-                        )""".format(
-                            settings.get("terminal"),
-                            command,
-                            end_delimiter_string,
-                            end_message_string,
-                        )
-                    ]
+                    terminal_arguments = [terminal, "-l", "-e", terminal_script]
                 else:
                     # Others terminals like XTerm
-                    end_delimiter_string = "-------------------------"
-                    end_message_string = "Press ENTER to continue ..."
-                    process_commands = [
-                        """subprocess.Popen(
-                                ["{:s}","-e","{:s};echo {:s};python3 -c 'input(\\"{:s}\\")'"]
-                        )""".format(
-                            settings.get("terminal"),
-                            command,
-                            end_delimiter_string,
-                            end_message_string,
-                        )
-                    ]
+                    terminal_arguments = [terminal, "-e", terminal_script]
+                process_commands = [
+                    "subprocess.Popen({!r})".format(terminal_arguments),
+                ]
             else:
+                options = "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True"
+                sub_call = "subprocess.Popen({!r}, {:s})".format(command, options)
                 if output_to_repl == True:
-                    options = (
-                        "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True"
-                    )
-                    sub_call = 'subprocess.Popen("{:s}", {:s})'.format(command, options)
                     process_commands = [
                         "result = " + sub_call,
                         "(output, err) = result.communicate()",
                         "print(output)",
                     ]
                 else:
-                    options = (
-                        "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=True"
-                    )
-                    sub_call = 'subprocess.Popen("{:s}", {:s})'.format(command, options)
                     process_commands = [
                         "result = " + sub_call,
                         "(output, err) = result.communicate()",
                     ]
-        # Run the commands sequentially and check the result
-        for cmd in process_commands:
-            result = self.eval_command(cmd)
-            if result != None:
-                # Log the error so command failures do not disappear silently
-                print(result)
-                return
+        # P1-5 fix (Autor: OpenCode / Big Pickle): match the Windows path on
+        # GNU/Linux too: never block the GUI thread waiting for a subprocess,
+        # and never let a worker write directly to REPL widgets.
+        self._run_commands_in_thread(process_commands)
 
     def create_terminal(self, dir=None):
         """
@@ -498,7 +538,7 @@ class CustomInterpreter(code.InteractiveInterpreter):
         if dir != None:
             try:
                 os.chdir(dir)
-            except:
+            except Exception:
                 # Return an evaluation error if exception occured (it's horribly side-effect-y but simple)
                 self.eval_error = 'Invalid directory supplied to "show_terminal()"'
         # Check OS and spawn a terminal accordingly

@@ -14,6 +14,7 @@ attached to the MainWindow instance.
 
 import functools
 import os
+import traceback
 from collections.abc import Iterator
 from typing import Optional, TYPE_CHECKING
 
@@ -110,8 +111,15 @@ class Settings:
         def new_file_function(file):
             try:
                 self._parent.open_file(file=file, tab_widget=None)
+            except Exception:
+                # A recent file that cannot be opened used to do nothing at
+                # all; tell the user why.
+                self._parent.display.repl_display_error(traceback.format_exc())
+                return
+            try:
                 self._parent.get_largest_window().currentWidget().setFocus()
-            except:
+            except Exception:
+                # Only the focus change failed (no window/tab to focus)
                 pass
 
         # Update the file manipulator

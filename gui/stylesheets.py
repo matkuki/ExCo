@@ -485,7 +485,7 @@ QWidget#TopBar, QWidget#FilterBar {{
     border-top: none;
 }}
 
-/* Action footers: fixed height, border-top only */
+/* Legacy bottom action footers: no active tab uses one; widget bars are top bars */
 QWidget#ActionFooter {{
     border-top: 1px solid {passive};
     border-left: none;
@@ -537,7 +537,7 @@ QWidget#TopBar, QWidget#FilterBar {{
 
     @staticmethod
     def action_footer() -> str:
-        """Action footer: fixed height, border-top only."""
+        """Legacy bottom action footer; widget action bars now use top_bar()."""
         passive = settings.get_theme()["indication"]["passiveborder"]
         return f"""
 QWidget#ActionFooter {{

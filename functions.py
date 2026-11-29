@@ -12,6 +12,7 @@ FILE DESCRIPTION:
 
 import ast
 import datetime
+import faulthandler
 import json
 import operator
 import os
@@ -20,11 +21,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import webbrowser
 from typing import *
+from typing import TextIO  # explicit: used by the output/crash-log helpers
 from types import TracebackType
 
 import constants
@@ -54,7 +57,21 @@ def create_thread(func, *args):
     t.start()
 
 
-icon_cache = {}
+icon_cache: dict[str, qt.QIcon] = {}
+
+# 'os.path.realpath' costs a syscall per path component; the menubar alone
+# resolves ~500 icon paths at startup, almost all repeats. Memoize the
+# resolution of (directory, name) pairs.
+_resolved_resource_paths: dict[tuple[str, str], str] = {}
+
+
+def _resolve_resource_path(directory: str, name: str) -> str:
+    key: tuple[str, str] = (directory, name)
+    resolved: str | None = _resolved_resource_paths.get(key)
+    if resolved is None:
+        resolved = unixify_join(directory, name)
+        _resolved_resource_paths[key] = resolved
+    return resolved
 
 
 def create_icon(icon: Union[qt.QPixmap, str]) -> qt.QIcon:
@@ -69,7 +86,7 @@ def create_icon(icon: Union[qt.QPixmap, str]) -> qt.QIcon:
         new_icon: qt.QIcon = qt.QIcon(icon)
     # Path
     elif isinstance(icon, str):
-        full_icon_path: str = unixify_join(data.resources_directory, icon)
+        full_icon_path: str = _resolve_resource_path(data.resources_directory, icon)
 
         # Check cache
         if full_icon_path in icon_cache.keys():
@@ -101,7 +118,7 @@ def get_resource_file(relative_path):
     return path
 
 
-pixmap_cache = {}
+pixmap_cache: dict[str, qt.QPixmap] = {}
 
 
 def create_pixmap(pixmap_name, directory=None):
@@ -110,7 +127,7 @@ def create_pixmap(pixmap_name, directory=None):
     """
     if directory == None:
         directory = data.resources_directory
-    pixmap_path = unixify_join(directory, pixmap_name)
+    pixmap_path = _resolve_resource_path(directory, pixmap_name)
     if pixmap_path in pixmap_cache.keys():
         cached_pixmap = pixmap_cache[pixmap_path]
         return qt.QPixmap(cached_pixmap)
@@ -127,13 +144,17 @@ def create_pixmap_with_size(pixmap_name, width=None, height=None):
     """
     pixmap = create_pixmap(pixmap_name)
     if width:
-        pixmap = pixmap.scaledToWidth(int(width), qt.Qt.TransformationMode.SmoothTransformation)
+        pixmap = pixmap.scaledToWidth(
+            int(width), qt.Qt.TransformationMode.SmoothTransformation
+        )
     if height:
-        pixmap = pixmap.scaledToHeight(int(height), qt.Qt.TransformationMode.SmoothTransformation)
+        pixmap = pixmap.scaledToHeight(
+            int(height), qt.Qt.TransformationMode.SmoothTransformation
+        )
     return pixmap
 
 
-__overlay_cache = {}
+__overlay_cache: dict[tuple[str, str], qt.QPixmap] = {}
 
 
 def ovarlay_images(base_path, overlay_path):
@@ -161,57 +182,60 @@ def ovarlay_images(base_path, overlay_path):
     return base_pixmap
 
 
-__LANGUAGE_ICON_MAP = {
+__LANGUAGE_ICON_MAP: dict[str, str] = {
     # Primary names (lowercase, normalized)
-    "python": "language_icons/logo_python.png",
-    "cython": "language_icons/logo_cython.png",
-    "c": "language_icons/logo_c.png",
-    "awk": "language_icons/logo_awk.png",
-    "c++": "language_icons/logo_cpp.png",
-    "cpp": "language_icons/logo_cpp.png",  # alias
-    "c / c++": "language_icons/logo_c_cpp.png",
-    "cicode": "language_icons/logo_cicode.png",
-    "oberon / modula": "language_icons/logo_oberon.png",
-    "d": "language_icons/logo_d.png",
-    "nim": "language_icons/logo_nim.png",
-    "ada": "language_icons/logo_ada.png",
-    "cmake": "language_icons/logo_cmake.png",
-    "css": "language_icons/logo_css.png",
-    "html": "language_icons/logo_html.png",
-    "json": "language_icons/logo_json.png",
-    "lua": "language_icons/logo_lua.png",
-    "matlab": "language_icons/logo_matlab.png",
-    "perl": "language_icons/logo_perl.png",
-    "ruby": "language_icons/logo_ruby.png",
-    "tcl": "language_icons/logo_tcl.png",
-    "tex": "language_icons/logo_tex.png",
-    "idl": "language_icons/logo_idl.png",
-    "bash": "language_icons/logo_bash.png",
-    "batch": "language_icons/logo_batch.png",
-    "fortran": "language_icons/logo_fortran.png",
-    "fortran77": "language_icons/logo_fortran77.png",
-    "coffeescript": "language_icons/logo_coffeescript.png",
-    "c#": "language_icons/logo_csharp.png",
-    "csharp": "language_icons/logo_csharp.png",  # alias
-    "cs": "language_icons/logo_csharp.png",  # another alias
-    "java": "language_icons/logo_java.png",
-    "javascript": "language_icons/logo_javascript.png",
-    "js": "language_icons/logo_javascript.png",  # alias
-    "makefile": "language_icons/logo_makefile.png",
-    "markdown": "tango_icons/markdown.png",
-    "octave": "language_icons/logo_octave.png",
-    "pascal": "language_icons/logo_pascal.png",
-    "postscript": "language_icons/logo_postscript.png",
-    "routeros": "language_icons/logo_routeros.png",
-    "spice": "language_icons/logo_spice.png",
-    "sql": "language_icons/logo_sql.png",
-    "verilog": "language_icons/logo_verilog.png",
-    "vhdl": "language_icons/logo_vhdl.png",
-    "xml": "language_icons/logo_xml.png",
-    "yaml": "language_icons/logo_yaml.png",
-    "zig": "language_icons/logo_zig.png",
-    "rust": "language_icons/logo_rust.png",
-    "go": "language_icons/logo_go.png",
+    "python": "language_icons/python-original.svg",
+    "cython": "language_icons/cython-file-icons.svg",
+    "hy": "language_icons/hy-cuddles.svg",
+    "c": "language_icons/c-original.svg",
+    "awk": "language_icons/awk-original.svg",
+    "c++": "language_icons/cplusplus-original.svg",
+    "cpp": "language_icons/cplusplus-original.svg",  # alias
+    "c / c++": "language_icons/cplusplus-original.svg",
+    "cicode": "feather/air-grey/help-circle.svg",
+    "oberon / modula": "language_icons/oberon-file-icons.svg",
+    "oberon/modula": "language_icons/oberon-file-icons.svg",  # extension key
+    "d": "language_icons/d-material.svg",
+    "nim": "language_icons/nim-original.svg",
+    "ada": "language_icons/ada-file-icons.svg",
+    "cmake": "language_icons/cmake-original.svg",
+    "css": "language_icons/css-original.svg",
+    "html": "language_icons/html5-original.svg",
+    "json": "language_icons/json-original.svg",
+    "lua": "language_icons/lua-original.svg",
+    "matlab": "language_icons/matlab-original.svg",
+    "perl": "language_icons/perl-original.svg",
+    "php": "language_icons/php-original.svg",
+    "ruby": "language_icons/ruby-original.svg",
+    "tcl": "language_icons/tcl-file-icons.svg",
+    "tex": "language_icons/tex-original.svg",
+    "idl": "language_icons/idl-file-icons.svg",
+    "bash": "language_icons/bash-original.svg",
+    "batch": "language_icons/batch-vscode-icons.svg",
+    "fortran": "language_icons/fortran-original.svg",
+    "fortran77": "language_icons/fortran-original.svg",
+    "coffeescript": "language_icons/coffeescript-original.svg",
+    "c#": "language_icons/csharp-original.svg",
+    "csharp": "language_icons/csharp-original.svg",  # alias
+    "cs": "language_icons/csharp-original.svg",  # another alias
+    "java": "language_icons/java-original.svg",
+    "javascript": "language_icons/javascript-original.svg",
+    "js": "language_icons/javascript-original.svg",  # alias
+    "makefile": "language_icons/makefile-material.svg",
+    "markdown": "language_icons/markdown-original.svg",
+    "octave": "language_icons/octave-file-icons.svg",
+    "pascal": "language_icons/pascal-file-icons.svg",
+    "postscript": "language_icons/postscript-file-icons.svg",
+    "routeros": "language_icons/routeros-simple-icons.svg",
+    "spice": "feather/air-grey/help-circle.svg",
+    "sql": "language_icons/sql-vscode-icons.svg",
+    "verilog": "language_icons/verilog-original.svg",
+    "vhdl": "language_icons/vhdl-file-icons.svg",
+    "xml": "language_icons/xml-original.svg",
+    "yaml": "language_icons/yaml-original.svg",
+    "zig": "language_icons/zig-original.svg",
+    "rust": "language_icons/rust-original.svg",
+    "go": "language_icons/go-original.svg",
     # Generic configs/data
     "ini": "tango_icons/document-properties.png",
     # Fallbacks
@@ -222,9 +246,9 @@ __LANGUAGE_ICON_MAP = {
 __FALLBACK_ICON = "tango_icons/file.png"
 
 
-def get_language_file_icon(language_name: str) -> str:
+def get_language_file_icon(language_name: str) -> qt.QIcon:
     """
-    Get the appropriate icon path for a given programming language name.
+    Get the appropriate icon for a given programming language name.
 
     Normalizes input (case-insensitive, strips whitespace), supports aliases,
     and falls back to a generic file icon if unknown.
@@ -233,7 +257,7 @@ def get_language_file_icon(language_name: str) -> str:
         language_name: Name of the programming language (e.g., 'Python', 'C++').
 
     Returns:
-        Path to the icon file (string).
+        QIcon for the language.
     """
     if not isinstance(language_name, str):
         language_name = str(language_name)
@@ -244,6 +268,28 @@ def get_language_file_icon(language_name: str) -> str:
     # Look up; fallback to default
     icon_path = __LANGUAGE_ICON_MAP.get(key, __FALLBACK_ICON)
     return create_icon(icon_path)
+
+
+__EXECUTABLE_ICON = "tango_icons/application-x-executable.png"
+__executable_icon: qt.QIcon | None = None
+
+
+def get_executable_icon() -> qt.QIcon:
+    """The icon of an executable file that has no icon of its own.
+
+    On Linux the icon theme's 'application-x-executable' is used when the
+    theme has one; otherwise (and on every other platform) the bundled Tango
+    icon. It is also what the tree explorer shows while a Windows executable's
+    own icon is being read, and when reading it fails.
+    """
+    global __executable_icon
+    if __executable_icon is None:
+        bundled: qt.QIcon = create_icon(__EXECUTABLE_ICON)
+        if data.platform == "Linux":
+            __executable_icon = qt.QIcon.fromTheme("application-x-executable", bundled)
+        else:
+            __executable_icon = bundled
+    return __executable_icon
 
 
 def create_language_document_icon_from_path(path, check_content=True):
@@ -262,6 +308,7 @@ def replace_text_in_files(
     """
     Search for the specified text in files in the specified directory and replace all instances
     of the search_text with replace_text and save the changes back to the file.
+    Returns -3 if a file could not be saved.
     """
     # Get the files with the search string in them
     found_files = find_files_with_text(
@@ -274,19 +321,29 @@ def replace_text_in_files(
     )
     if found_files == None:
         return []
+    # P0-3 fix (Autor: OpenCode / Big Pickle): the search text is literal
+    # (find_files_with_text matches literally), so escape it; a raw pattern
+    # would also replace unrelated text, and a raw replacement would interpret
+    # backslashes as regex escapes.
+    flags = 0 if case_sensitive == True else re.IGNORECASE
+    compiled_search_re = re.compile(re.escape(search_text), flags)
     # Loop through the found list and replace the text
     for file in found_files:
-        # Read the file
-        file_text = read_file_to_string(file)
-        # Compile the regex expression according to case sensitivity
-        if case_sensitive == True:
-            compiled_search_re = re.compile(search_text)
-        else:
-            compiled_search_re = re.compile(search_text, re.IGNORECASE)
+        # P1-1/P1-2 fix (Autor: OpenCode / Big Pickle): keep the file's own
+        # encoding, BOM and line endings; text is normalized to LF internally
+        # and the original metadata is restored by write_to_file.
+        file_text, encoding, errors, eol, bom = read_file_with_metadata(file)
+        if file_text is None:
+            return -3
         # Replace all instances of search text with the replace text
-        replaced_text = re.sub(compiled_search_re, replace_text, file_text)
-        # Write the replaced text back to the file
-        write_to_file(replaced_text, file)
+        replaced_text = compiled_search_re.sub(lambda _match: replace_text, file_text)
+        # P0-3 fix (Autor: OpenCode / Big Pickle): never report a successful
+        # replacement when the destination could not be saved.
+        write_result = write_to_file(
+            replaced_text, file, encoding=encoding, errors=errors, eol=eol, bom=bom
+        )
+        if write_result is not True:
+            return -3
     # Return the found files list
     return found_files
 
@@ -334,7 +391,9 @@ def get_nim_node_tree(nim_code):
     # Nested function for finding the closing parenthesis of parameter definitions
     def get_closing_parenthesis(current_step, lines):
         for ln in range(current_step, len(lines)):
-            if ")" in lines[ln] and (lines[ln].count(")") == (lines[ln].count("(") + 1)):
+            if ")" in lines[ln] and (
+                lines[ln].count(")") == (lines[ln].count("(") + 1)
+            ):
                 return ln
         else:
             return None
@@ -379,7 +438,9 @@ def get_nim_node_tree(nim_code):
                     parameter_string = ""
                     open_index = line_list[current_line_number].find("(") + 1
                     parameter_string += line_list[current_line_number][open_index:]
-                    for i in range(current_line_number + 1, body_starting_line_number + 1):
+                    for i in range(
+                        current_line_number + 1, body_starting_line_number + 1
+                    ):
                         if ")" in line_list[i] and (
                             line_list[i].count(")") == (line_list[i].count("(") + 1)
                         ):
@@ -387,27 +448,39 @@ def get_nim_node_tree(nim_code):
                             current_parameter = line_list[i][:close_index].strip()
                             # Filter out the parameter initialization
                             if "=" in current_parameter:
-                                current_parameter = current_parameter[: current_parameter.find("=")]
+                                current_parameter = current_parameter[
+                                    : current_parameter.find("=")
+                                ]
                             parameter_string += current_parameter
                         else:
                             current_parameter = line_list[i].strip()
                             # Filter out the parameter initialization
                             if "=" in current_parameter:
-                                current_parameter = current_parameter[: current_parameter.find("=")]
+                                current_parameter = current_parameter[
+                                    : current_parameter.find("=")
+                                ]
                             parameter_string += current_parameter
                     parameters = [
-                        par.strip() for par in parameter_string.split(",") if par.strip() != ""
+                        par.strip()
+                        for par in parameter_string.split(",")
+                        if par.strip() != ""
                     ]
                     # Check the return type
-                    split_line = line_list[body_starting_line_number][close_index:].split(":")
+                    split_line = line_list[body_starting_line_number][
+                        close_index:
+                    ].split(":")
                     if len(split_line) > 1:
                         return_type = split_line[1].replace("=", "")
                         return_type = return_type.strip()
                 else:
                     open_index = line_list[current_line_number].find("(") + 1
                     close_index = line_list[current_line_number].find(")")
-                    parameter_string = line_list[current_line_number][open_index:close_index]
-                    parameters = [par for par in parameter_string.split(",") if par.strip() != ""]
+                    parameter_string = line_list[current_line_number][
+                        open_index:close_index
+                    ]
+                    parameters = [
+                        par for par in parameter_string.split(",") if par.strip() != ""
+                    ]
                     # Check the return type
                     split_line = line_list[current_line_number][close_index:].split(":")
                     if len(split_line) > 1:
@@ -429,7 +502,10 @@ def get_nim_node_tree(nim_code):
         if "=" in current_line and current_line.strip().endswith("="):
             # Check if the declaration is a one-liner
             if (current_line.strip().endswith("=") == False) and (
-                (len(current_line.split("=")) == 2 and current_line.split("=")[1].strip() != "")
+                (
+                    len(current_line.split("=")) == 2
+                    and current_line.split("=")[1].strip() != ""
+                )
                 or (
                     len(current_line.split("=")) > 2
                     and current_line[current_line.rfind(")") :].split("=")[1] != ""
@@ -444,10 +520,15 @@ def get_nim_node_tree(nim_code):
                     starting_line_number = body_starting_line_number + 1
                 # Parse the procedure for its local child nodes
                 sub_node_lines = []
-                compare_indentation = get_next_blocks_indentation(starting_line_number, line_list)
+                compare_indentation = get_next_blocks_indentation(
+                    starting_line_number, line_list
+                )
                 for ln in range(starting_line_number, len(line_list)):
                     # Skip empty lines
-                    if line_list[ln].strip() == "" or line_list[ln].strip().startswith("#") == True:
+                    if (
+                        line_list[ln].strip() == ""
+                        or line_list[ln].strip().startswith("#") == True
+                    ):
                         # Add the blank space at the correct indentation level
                         # to have the correct number of lines in the list
                         sub_node_lines.append(" " * compare_indentation)
@@ -463,9 +544,13 @@ def get_nim_node_tree(nim_code):
                     # For loop looped through all of the lines, skip them
                     local_skip_to_line = len(line_list) - 1
                 starting_line_number += previous_offset
-                node = parse_node(node, sub_node_lines, line_offset=starting_line_number)
+                node = parse_node(
+                    node, sub_node_lines, line_offset=starting_line_number
+                )
         elif (
-            search_string == "class" or search_string == "namespace" or search_string == "property"
+            search_string == "class"
+            or search_string == "namespace"
+            or search_string == "property"
         ):
             """special macro identifiers: class, namespace, ..."""
             # Adjust the procedure body starting line as needed
@@ -474,10 +559,15 @@ def get_nim_node_tree(nim_code):
                 starting_line_number = body_starting_line_number + 1
             # Parse the procedure for its local child nodes
             sub_node_lines = []
-            compare_indentation = get_next_blocks_indentation(starting_line_number, line_list)
+            compare_indentation = get_next_blocks_indentation(
+                starting_line_number, line_list
+            )
             for ln in range(starting_line_number, len(line_list)):
                 # Skip empty lines
-                if line_list[ln].strip() == "" or line_list[ln].strip().startswith("#") == True:
+                if (
+                    line_list[ln].strip() == ""
+                    or line_list[ln].strip().startswith("#") == True
+                ):
                     # Add the blank space at the correct indentation level
                     # to have the correct number of lines in the list
                     sub_node_lines.append(" " * compare_indentation)
@@ -614,7 +704,11 @@ def get_nim_node_tree(nim_code):
                     let_statement = False
             elif var_statement == True:
                 if current_indentation == compare_indentation:
-                    if ":" in line and "=" in line and (line.find(":") < line.find("=")):
+                    if (
+                        ":" in line
+                        and "=" in line
+                        and (line.find(":") < line.find("="))
+                    ):
                         type = line.split(":")[1].split("=")[0].strip()
                         line = line.split(":")[0].strip()
                     elif ":" in line and not ("=" in line):
@@ -657,7 +751,9 @@ def get_nim_node_tree(nim_code):
             if line.startswith("import ") or line == "import":
                 if line == "import":
                     import_statement = True
-                    compare_indentation = get_next_blocks_indentation(line_count + 1, code_lines)
+                    compare_indentation = get_next_blocks_indentation(
+                        line_count + 1, code_lines
+                    )
                 else:
                     line = line.replace("import", "")
                     for module in line.split(","):
@@ -671,7 +767,9 @@ def get_nim_node_tree(nim_code):
             elif line.startswith("type ") or line == "type":
                 if line == "type":
                     type_statement = True
-                    compare_indentation = get_next_blocks_indentation(line_count + 1, code_lines)
+                    compare_indentation = get_next_blocks_indentation(
+                        line_count + 1, code_lines
+                    )
                 else:
                     line = line.replace("type", "")
                     type_node = NimNode()
@@ -682,7 +780,9 @@ def get_nim_node_tree(nim_code):
             elif line.startswith("const ") or line == "const":
                 if line == "const":
                     const_statement = True
-                    compare_indentation = get_next_blocks_indentation(line_count + 1, code_lines)
+                    compare_indentation = get_next_blocks_indentation(
+                        line_count + 1, code_lines
+                    )
                 else:
                     line = line.replace("const", "")
                     const_node = NimNode()
@@ -698,7 +798,9 @@ def get_nim_node_tree(nim_code):
             elif line.startswith("let ") or line == "let":
                 if line == "let":
                     let_statement = True
-                    compare_indentation = get_next_blocks_indentation(line_count + 1, code_lines)
+                    compare_indentation = get_next_blocks_indentation(
+                        line_count + 1, code_lines
+                    )
                 else:
                     line = line.replace("let", "")
                     let_node = NimNode()
@@ -714,10 +816,16 @@ def get_nim_node_tree(nim_code):
             elif line.startswith("var ") or line == "var":
                 if line == "var":
                     var_statement = True
-                    compare_indentation = get_next_blocks_indentation(line_count + 1, code_lines)
+                    compare_indentation = get_next_blocks_indentation(
+                        line_count + 1, code_lines
+                    )
                 else:
                     line = line.replace("var", "")
-                    if ":" in line and "=" in line and (line.find(":") < line.find("=")):
+                    if (
+                        ":" in line
+                        and "=" in line
+                        and (line.find(":") < line.find("="))
+                    ):
                         type = line.split(":")[1].split("=")[0].strip()
                         line = line.split(":")[0].strip()
                     elif ":" in line and not ("=" in line):
@@ -890,7 +998,9 @@ def get_python_node_list(python_code):
     nodes = [node for node in ast.walk(parsed_string)]
     # Get import/import_from nodes, combine them into one list and sort them
     import_nodes = [
-        (node.names[0].name, node.lineno) for node in nodes if isinstance(node, ast.Import)
+        (node.names[0].name, node.lineno)
+        for node in nodes
+        if isinstance(node, ast.Import)
     ]
     importfrom_nodes = [
         (node.module, node.lineno) for node in nodes if isinstance(node, ast.ImportFrom)
@@ -973,14 +1083,18 @@ def get_python_node_tree(python_code):
                         )
                         globals_list.append(name)
             return new_nodes
-        elif isinstance(ast_node, ast.AnnAssign) and (level == 0 or parent_node == None):
+        elif isinstance(ast_node, ast.AnnAssign) and (
+            level == 0 or parent_node == None
+        ):
             # Type annotated globals
             new_nodes = []
             target = ast_node.target
             if hasattr(target, "id") == True:
                 name = target.id
                 if not (name in globals_list):
-                    new_nodes.append(PythonNode(name, "global_variable", ast_node.lineno, level))
+                    new_nodes.append(
+                        PythonNode(name, "global_variable", ast_node.lineno, level)
+                    )
                     globals_list.append(name)
             return new_nodes
         elif isinstance(ast_node, ast.Global):
@@ -1002,7 +1116,9 @@ def get_python_node_tree(python_code):
                                 parent_node.children.append(n)
                         else:
                             parent_node.children.append(result)
-                parent_node.children = sorted(parent_node.children, key=lambda x: x.name)
+                parent_node.children = sorted(
+                    parent_node.children, key=lambda x: x.name
+                )
             else:
                 new_nodes = []
                 if hasattr(ast_node, "body"):
@@ -1175,11 +1291,19 @@ def get_c_function_list(c_code):
                 if token == "{" and previous_token == ")":
                     # The function has passed the filter, add it to the list
                     function_list.append((last_found_function, last_line))
-                elif token == "(" and re.match(r"\w", previous_token) and parenthesis_count == 0:
+                elif (
+                    token == "("
+                    and re.match(r"\w", previous_token)
+                    and parenthesis_count == 0
+                ):
                     last_found_function = previous_token
                     last_line = current_line
         # Check for various state changes
-        if multiline_commenting == False and singleline_commenting == False and stringing == False:
+        if (
+            multiline_commenting == False
+            and singleline_commenting == False
+            and stringing == False
+        ):
             if token == "{":
                 curly_count += 1
             elif token == "}":
@@ -1272,7 +1396,9 @@ def get_node_tree_with_ctags(code, parser):
                     [ctags_program, "--version"], stdout=subprocess.PIPE, shell=False
                 ).communicate()[0]
             output_utf = output.decode("utf-8")
-            if output_utf.startswith("Exuberant Ctags") or output_utf.startswith("Universal Ctags"):
+            if output_utf.startswith("Exuberant Ctags") or output_utf.startswith(
+                "Universal Ctags"
+            ):
                 ctags_present = True
         except Exception as ex:
             if data.platform == "Windows":
@@ -1292,17 +1418,24 @@ def get_node_tree_with_ctags(code, parser):
                     + "If you are using a Debian based operating system,\n"
                     + "try executing 'sudo apt-get install exuberant-ctags' to install Exuberant-Ctags."
                 )
-    # Create the file for parsing
-    filename = "temporary_ctags_file"
+    # Create the file for parsing.
+    # A unique file in the system temp directory, written as UTF-8. It used to
+    # be a fixed "temporary_ctags_file" in the current working directory
+    # (which the REPL can change), written in the locale encoding (cp1250 on
+    # Windows, raising UnicodeEncodeError for other characters), shared by
+    # concurrent parses, and left behind when parsing failed. ctags is told
+    # the language explicitly ('--language-force'), so the name does not
+    # matter, and its JSON output is decoded as UTF-8 below.
     replace_word = "/\\/"
     if parser == "JSON":
         filtered_code = code.replace(".", replace_word)
     else:
         filtered_code = code
-    with open(filename, "w+") as f:
+    file_descriptor, filename = tempfile.mkstemp(prefix="exco_ctags_", suffix=".txt")
+    with os.fdopen(file_descriptor, "w", encoding="utf-8") as f:
         f.write(filtered_code)
-        f.close()
-    # Parse the file with ctags
+    # Parse the file with ctags; the temporary file is removed afterwards
+    # whether ctags succeeded or not
     try:
         if parser == "ASSEMBLY":
             flags = (
@@ -1401,6 +1534,12 @@ def get_node_tree_with_ctags(code, parser):
     except Exception as ex:
         repl_print(ex)
         raise Exception("Parse error!")
+    finally:
+        # Delete the temporary parsing file
+        try:
+            os.remove(filename)
+        except OSError:
+            pass
     # Initialize state variables
     main_node = CNode("module", "", 0, -1)
     main_node_list = []
@@ -1422,7 +1561,7 @@ def get_node_tree_with_ctags(code, parser):
             continue
         try:
             json_data = json.loads(line)
-        except:
+        except Exception:
             traceback.print_exc()
             continue
         # Skip non-tag items
@@ -1438,9 +1577,6 @@ def get_node_tree_with_ctags(code, parser):
             parent_type = json_data["scopeKind"]
             parent = (parent_type, parent_name)
         add_node(CNode(name, kind, line_number, 0, in_parent=parent))
-
-    # Delete the temporary parsing file
-    os.remove(filename)
 
     # Sort the nodes alphabetically
     def compare_function(item):
@@ -1604,22 +1740,30 @@ def get_c_node_tree(c_code):
                         add_node(CNode(include_string, "include", macro_line, 0))
                     elif macro_type == "define":
                         define_macro = macro_tokens[0]
-                        debug_print(level, "Found define:\n", (level + 1) * "    ", define_macro)
+                        debug_print(
+                            level, "Found define:\n", (level + 1) * "    ", define_macro
+                        )
                         add_node(CNode(define_macro, "define", macro_line, 0))
                     elif macro_type == "undef":
                         undef_macro = macro_tokens[0]
-                        debug_print(level, "Found undef:\n", (level + 1) * "    ", undef_macro)
+                        debug_print(
+                            level, "Found undef:\n", (level + 1) * "    ", undef_macro
+                        )
                         add_node(CNode(undef_macro, "undef", macro_line, 0))
                     elif macro_type == "pragma":
                         pragma_macro = macro_tokens[0]
                         # Watcom compiler 'aux' keyword check
                         if pragma_macro == "aux":
                             pragma_macro = macro_tokens[1]
-                        debug_print(level, "Found pragma:\n", (level + 1) * "    ", pragma_macro)
+                        debug_print(
+                            level, "Found pragma:\n", (level + 1) * "    ", pragma_macro
+                        )
                         add_node(CNode(pragma_macro, "pragma", macro_line, 0))
                     elif macro_type == "error":
                         error_macro = " ".join(macro_tokens)[:10] + "..."
-                        debug_print(level, "Found error:\n", (level + 1) * "    ", error_macro)
+                        debug_print(
+                            level, "Found error:\n", (level + 1) * "    ", error_macro
+                        )
                         add_node(CNode(error_macro, "error", macro_line, 0))
                     # Reset the macroing flag
                     macro_tokens = []
@@ -1709,7 +1853,7 @@ def get_c_node_tree(c_code):
                                         ):
                                             func = return_list.pop()
                                             return_list.append(func + item)
-                                    except:
+                                    except Exception:
                                         return_list.append(item)
                                 else:
                                     return_list.append(item)
@@ -1739,9 +1883,15 @@ def get_c_node_tree(c_code):
                                     prototype,
                                 )
                             elif length == 3:
-                                if "(" in result[1] and ")" in result[1] and (level == 0):
+                                if (
+                                    "(" in result[1]
+                                    and ")" in result[1]
+                                    and (level == 0)
+                                ):
                                     prototype = result[1][: result[1].find("(")]
-                                    add_node(CNode(prototype, "prototype", current_line, 0))
+                                    add_node(
+                                        CNode(prototype, "prototype", current_line, 0)
+                                    )
                                     debug_print(
                                         level,
                                         "Found prototype 1:\n",
@@ -1785,14 +1935,20 @@ def get_c_node_tree(c_code):
                                             else:
                                                 var_name = g[-1]
                                         if var_name.isidentifier():
-                                            add_node(CNode(var_name, "var", current_line, 0))
+                                            add_node(
+                                                CNode(var_name, "var", current_line, 0)
+                                            )
                                             debug_print(
                                                 level,
                                                 "Found variable 1:\n",
                                                 (level + 1) * "    ",
                                                 var_name,
                                             )
-                            elif result[-2].isidentifier() and not ("=" in result) and (level == 0):
+                            elif (
+                                result[-2].isidentifier()
+                                and not ("=" in result)
+                                and (level == 0)
+                            ):
                                 variable = result[-2]
                                 add_node(CNode(variable, "var", current_line, 0))
                                 debug_print(
@@ -1830,7 +1986,7 @@ def get_c_node_tree(c_code):
                                 )
                             else:
                                 pass
-                        except:
+                        except Exception:
                             debug_print(
                                 level - 1,
                                 "**** UNKNOWN NODE ****",
@@ -1864,7 +2020,7 @@ def get_c_node_tree(c_code):
                                     func_name,
                                 )
                                 func_found = True
-                    except:
+                    except Exception:
                         pass
                     if func_found == False and not (
                         any(x in composite_types for x in current_statement_tokens)
@@ -1887,7 +2043,9 @@ def get_c_node_tree(c_code):
                     )
                     current_statement_tokens.append("{ ... }")
                     if func_found:
-                        debug_print(level, "function end '{}':".format(func_name), skip_to_token)
+                        debug_print(
+                            level, "function end '{}':".format(func_name), skip_to_token
+                        )
                         current_statement_tokens = []
                 elif token == "}" and previous_token != "'" and next_token != "'":
                     return node_list, i + index
@@ -1922,7 +2080,7 @@ def get_c_node_tree(c_code):
                                         if "{" in tks[j + 1 + k].strip():
                                             function_flag = True
                                             break
-                                except:
+                                except Exception:
                                     pass
                                 break
                             else:
@@ -1950,7 +2108,9 @@ def get_c_node_tree(c_code):
         # Return the accumulated node list
         return node_list, skip_to_token
 
-    main_node_list, skip_to_token = parse_loop(main_tokens, main_node_list, main_current_line, 0, 0)
+    main_node_list, skip_to_token = parse_loop(
+        main_tokens, main_node_list, main_current_line, 0, 0
+    )
 
     # Sort the nodes alphabetically
     def compare_function(item):
@@ -1979,7 +2139,8 @@ def index_strings_in_linelist(search_text, list_of_lines, case_sensitive=False):
     # Check for and extend the list with all matches
     for i, line in enumerate(list_of_lines):
         line_matches = [
-            (i, match.start(), i, match.end()) for match in re.finditer(compiled_search_re, line)
+            (i, match.start(), i, match.end())
+            for match in re.finditer(compiled_search_re, line)
         ]
         list_of_matches.extend(line_matches)
     return list_of_matches
@@ -2028,7 +2189,8 @@ def index_strings_in_text(
         compiled_search_re = re.compile(search_text, re.IGNORECASE)
     # Create the list with all of the matches
     list_of_matches = [
-        (0, match.start(), 0, match.end()) for match in re.finditer(compiled_search_re, text)
+        (0, match.start(), 0, match.end())
+        for match in re.finditer(compiled_search_re, text)
     ]
     return list_of_matches
 
@@ -2128,7 +2290,9 @@ def replace_and_index(
             for i in range(len(split_input_text)):
                 if split_input_text[i] != split_replaced_text[i]:
                     replaced_match_indexes.append(i)
-        except:
+        except IndexError:
+            # P2-4 fix (Autor: OpenCode / Big Pickle): only a changed line count
+            # is expected here; a bare handler hid unrelated programming errors.
             # If regular expression replaced lines,
             # then we cannot highlight the replacements
             replaced_match_indexes = []
@@ -2198,18 +2362,26 @@ def regex_replace_text(
     return replaced_text
 
 
-def is_config_file(file_with_path):
-    file_with_path = file_with_path.replace("\\", "/")
-    if os.path.isfile(file_with_path) == False:
+def is_config_file(file_with_path: str | None) -> bool:
+    """
+    Return True if 'file_with_path' is the user functions file,
+    'data.config_file' ('~/.exco/userfunctions.cfg').
+
+    Saving that file in an editor makes the MainWindow re-import the user
+    functions and rebuild the menubar.
+
+    The old version compared the file's *basename* with the *full* path in
+    'data.config_file', and its directory with 'data.application_directory',
+    although the file lives in 'data.settings_directory'. Neither test could
+    ever pass, so the function always returned False and saving
+    'userfunctions.cfg' never reloaded anything. Both paths are now compared
+    whole, after 'normalize_path' (absolute, case-folded on Windows,
+    separators unified). The old version also rewrote 'data.config_file'
+    and 'data.application_directory' as a side effect; that is gone too.
+    """
+    if not file_with_path or not os.path.isfile(file_with_path):
         return False
-    file = os.path.basename(file_with_path)
-    path = os.path.dirname(file_with_path)
-    data.config_file = data.config_file.replace("\\", "/")
-    data.application_directory = data.application_directory.replace("\\", "/")
-    if file == data.config_file and path == data.application_directory:
-        return True
-    else:
-        return False
+    return normalize_path(file_with_path) == normalize_path(data.config_file)
 
 
 def create_default_config_file():
@@ -2290,7 +2462,7 @@ def get_index(start):
         counter += 1
 
 
-def process_events(cycles: int = 1, delay: float = None) -> None:
+def process_events(cycles: int = 1, delay: float | None = None) -> None:
     for i in range(cycles):
         qt.QCoreApplication.processEvents()
     if delay is not None:
@@ -2390,16 +2562,27 @@ def performance_timer_show(text=None):
     if not PERFORMANCE_MEASURING_FLAG:
         return
     global performance_timer_last_point
+    info_text = "PERFORMANCE-TIMER"
     try:
-        info_text = "PERFORMANCE-TIMER"
         if text:
             info_text = text
         current_point = time.perf_counter()
         end_count = current_point - performance_timer_starting_count
         diff_count = current_point - performance_timer_last_point
         performance_timer_last_point = current_point
-        print("Time: {:.4f}s / diff: {:.4f} -> [{}]".format(end_count, diff_count, info_text))
-    except:
+        print(
+            "Time: {:.4f}s / diff: {:.4f} -> [{}]".format(
+                end_count, diff_count, info_text
+            )
+        )
+    except (NameError, TypeError) as error:
+        # P2-4 fix (Autor: OpenCode / Big Pickle): a missing timer start or a
+        # non-numeric tick is a real diagnostic, so log it instead of silently
+        # replacing it with a generic "Error!" line.
+        print(
+            f"ExCo: performance timer failed for '{info_text}': {error}",
+            file=sys.stderr,
+        )
         print("[{}] Error!".format(info_text))
 
 
@@ -2426,7 +2609,14 @@ def open_item_in_explorer(path):
                     subprocess.Popen(["xdg-open", os.path.dirname(path)])
                 else:
                     subprocess.Popen(["xdg-open", path])
-        except:
+        except (OSError, ValueError) as error:
+            # P2-4 fix (Autor: OpenCode / Big Pickle): process-launch failures
+            # used to disappear into a bare handler; keep the False contract but
+            # leave the reason in the redirected output log.
+            print(
+                f"ExCo: could not open '{path}' in the file explorer: {error}",
+                file=sys.stderr,
+            )
             return False
         # No error
         return True
@@ -2453,7 +2643,13 @@ def open_terminal_in_directory(directory: str) -> bool:
             import settings
 
             subprocess.Popen([settings.get("terminal")], cwd=directory)
-    except:
+    except (OSError, KeyError, TypeError) as error:
+        # P2-4 fix (Autor: OpenCode / Big Pickle): report launcher/settings
+        # failures instead of hiding them behind a bare except.
+        print(
+            f"ExCo: could not open a terminal in '{directory}': {error}",
+            file=sys.stderr,
+        )
         return False
     # No error
     return True
@@ -2516,7 +2712,9 @@ Docking system helpers
 """
 
 
-def right_replace(text: str, old_substring: str, new_substring: str, max_occurrences: int) -> str:
+def right_replace(
+    text: str, old_substring: str, new_substring: str, max_occurrences: int
+) -> str:
     """
     Replaces the rightmost occurrences of a substring in a given text.
     """
@@ -2563,7 +2761,9 @@ def output_get_file_with_timestamp() -> str:
     sf = os.path.splitext(OUTPUT_FILENAME)
     return os.path.join(
         output_get_backup_directory(),
-        OUTPUT_FILENAME.replace(sf[1], get_default_datetime_formatted_string() + ".txt"),
+        OUTPUT_FILENAME.replace(
+            sf[1], get_default_datetime_formatted_string() + ".txt"
+        ),
     )
 
 
@@ -2571,26 +2771,136 @@ def get_default_datetime_formatted_string() -> str:
     return datetime.datetime.now().strftime(".%Y%m%d_%H%M%S")
 
 
+class LockedOutputSink:
+    """Serialize writes to the redirected output file across all threads.
+
+    P2-1 fix (Autor: OpenCode / Big Pickle): `sys.stdout` and `sys.stderr` used
+    to point at one bare `TextIOWrapper`. A REPL worker and the GUI could then
+    interleave their `write()` calls inside a single traceback or log line.
+    Every public write/flush operation now holds one process-wide re-entrant
+    lock, and both streams deliberately share the same sink instance.
+    """
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream: TextIO = stream
+        self._lock: threading.RLock = threading.RLock()
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Expose the lock so tests can prove writes are serialized."""
+        return self._lock
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            return self._stream.write(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        with self._lock:
+            self._stream.writelines(lines)
+
+    def flush(self) -> None:
+        with self._lock:
+            self._stream.flush()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    def isatty(self) -> bool:
+        return self._stream.isatty()
+
+    def writable(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._stream.close()
+
+    @property
+    def encoding(self) -> str | None:
+        return getattr(self._stream, "encoding", None)
+
+    @property
+    def errors(self) -> str | None:
+        return getattr(self._stream, "errors", None)
+
+    def __getattr__(self, name: str) -> Any:
+        # P2-1 fix (Autor: OpenCode / Big Pickle): forward the rest of the
+        # TextIOWrapper interface (`.buffer`, `.name`, `.mode`, ...) so code
+        # executed inside the REPL keeps working with the redirected stream.
+        return getattr(self._stream, name)
+
+
+original_output_stream: TextIO = sys.stdout
+original_error_stream: TextIO = sys.stderr
+original_except_hook: Any = sys.excepthook
+original_threading_except_hook: Any = threading.excepthook
+_locked_output_sink: LockedOutputSink | None = None
+
+
 def output_redirect() -> None:
-    # Store original values
+    """Redirect both output streams through one locked sink.
+
+    P2-1 fix (Autor: OpenCode / Big Pickle): repeated calls keep the original
+    console streams instead of recording a previous sink as "original", and
+    close the superseded log handle before opening the new one.
+    """
     global original_output_stream
-    original_output_stream = sys.stdout
     global original_error_stream
-    original_error_stream = sys.stderr
     global original_except_hook
-    original_except_hook = sys.excepthook
+    global _locked_output_sink
 
-    # Output file
+    if not isinstance(sys.stdout, LockedOutputSink):
+        original_output_stream = sys.stdout
+    if not isinstance(sys.stderr, LockedOutputSink):
+        original_error_stream = sys.stderr
+    if sys.excepthook is not exception_hook:
+        original_except_hook = sys.excepthook
+
+    if _locked_output_sink is not None:
+        try:
+            _locked_output_sink.close()
+        except OSError:
+            pass
+
+    # Output file; line buffering makes each completed line durable for the
+    # crash diagnostics written by exception_hook.
     output_file: str = output_get_file()
-
-    # Open file and redirect output
-    f: TextIOWrapper = open(output_file, "w+", encoding="utf-8", newline="\n", errors="replace")
-    sys.stdout = f
-    sys.stderr = f
+    output_stream: TextIO = open(
+        output_file,
+        "w+",
+        encoding="utf-8",
+        newline="\n",
+        errors="replace",
+        buffering=1,
+    )
+    sink = LockedOutputSink(output_stream)
+    sys.stdout = cast(TextIO, sink)
+    sys.stderr = cast(TextIO, sink)
+    _locked_output_sink = sink
 
     # Adapt exception hook for all threads
-    sys.excepthook = exception_hook
-    install_thread_exception_hook()
+    install_exception_hooks()
+
+
+def output_restore() -> None:
+    """Restore the console streams and close the redirected log.
+
+    P2-1 fix (Autor: OpenCode / Big Pickle): tests and embedders need a way to
+    unwind the process-wide redirection without leaving a locked file open.
+    """
+    global _locked_output_sink
+
+    if _locked_output_sink is not None:
+        try:
+            _locked_output_sink.close()
+        except OSError:
+            pass
+        _locked_output_sink = None
+    sys.stdout = original_output_stream
+    sys.stderr = original_error_stream
+    sys.excepthook = original_except_hook
+    threading.excepthook = original_threading_except_hook
+    _close_native_crash_log()
 
 
 # --- Uncaught exception reporting -------------------------------------------
@@ -2625,19 +2935,29 @@ def exception_hook(
     global _exception_report_count
     global _exception_reporting
 
-    print("-" * 80)
-    print(
-        "".join(traceback.format_exception(exctype, value, trace)),
-        end="",
-    )
-    print("-" * 80)
-    # The output file is still open, so the traceback has to be flushed to
-    # survive a hard crash (or the app being closed right after).
+    # Nothing in this function may raise: an exception escaping a
+    # 'sys.excepthook' is itself reported by Python and, for an exception that
+    # came out of a Qt slot, is the last line of defence between the user's
+    # unsaved documents and a dead process. So even writing the log is
+    # guarded, with the original console stderr as the fallback.
     try:
+        text: str = "".join(traceback.format_exception(exctype, value, trace))
+    except Exception:
+        text = "{}: {!r}\n".format(getattr(exctype, "__name__", exctype), value)
+    try:
+        print("-" * 80)
+        print(text, end="")
+        print("-" * 80)
+        # The output file is still open, so the traceback has to be flushed to
+        # survive a hard crash (or the app being closed right after).
         if hasattr(sys.stdout, "flush"):
             sys.stdout.flush()
     except Exception:
-        pass
+        # The log stream is broken (closed file, full disk, ...)
+        try:
+            sys.__stderr__.write(text)  # type: ignore[union-attr]
+        except Exception:
+            pass
 
     if _exception_reporting:
         return
@@ -2652,14 +2972,87 @@ def exception_hook(
                 "Unhandled exception limit reached, further exceptions are "
                 "only logged to the output file."
             )
-        report_unhandled_exception(
-            "".join(traceback.format_exception(exctype, value, trace))
-        )
+        report_unhandled_exception(text)
     except Exception:
         # Reporting must never raise back into the hook.
         pass
     finally:
         _exception_reporting = False
+
+
+def _thread_excepthook(args: "threading.ExceptHookArgs") -> None:
+    """'threading.excepthook' replacement: route to the global hook.
+
+    Covers worker threads the 'Thread.run' wrapper of
+    'install_thread_exception_hook' could not (eg. a thread object created
+    before the wrapper was installed). A thread leaving through 'SystemExit'
+    is a normal way to end and is not reported, like the default hook.
+    """
+    if args.exc_type is SystemExit:
+        return
+    exception_hook(
+        args.exc_type,
+        args.exc_value if args.exc_value is not None else args.exc_type(),
+        args.exc_traceback,
+    )
+
+
+# Native crashes (access violations, aborts) cannot be caught from Python: the
+# process dies. 'faulthandler' at least writes the Python stack of every thread
+# to this file, so such a crash leaves a diagnosis instead of vanishing.
+NATIVE_CRASH_FILENAME: str = "native_crash.txt"
+_native_crash_file: TextIO | None = None
+
+
+def _close_native_crash_log() -> None:
+    """Stop 'faulthandler' and remove its log file again if nothing was written."""
+    global _native_crash_file
+    if _native_crash_file is None:
+        return
+    path: str = _native_crash_file.name
+    try:
+        faulthandler.disable()
+        _native_crash_file.close()
+        if os.path.getsize(path) == 0:
+            os.remove(path)
+    except OSError:
+        pass
+    _native_crash_file = None
+
+
+def install_exception_hooks() -> None:
+    """Make sure no uncaught Python exception can take the application down.
+
+    PyQt6 aborts the whole process (it calls 'qFatal') when an exception
+    escapes a Qt slot, event handler or virtual override while
+    'sys.excepthook' is still the interpreter's default. Installing
+    'exception_hook' turns each such exception into a log entry plus a REPL
+    message, and the application keeps running.
+
+    This used to happen only as a side effect of 'output_redirect', which
+    'exco.py' skips with '--debug' and whose failure it only printed, so in
+    those cases any exception in a slot killed the editor with its unsaved
+    documents. Call this first thing at start-up; it is idempotent.
+
+    Installs: 'sys.excepthook' (main thread, Qt slots and virtual overrides),
+    'threading.excepthook' and the 'Thread.run' wrapper (Python threads), and
+    'faulthandler' for crashes that no Python code can intercept.
+    """
+    global _native_crash_file
+    sys.excepthook = exception_hook
+    threading.excepthook = _thread_excepthook  # type: ignore[assignment]
+    install_thread_exception_hook()
+    if _native_crash_file is None:
+        try:
+            crash_path: str = unixify_join(
+                output_get_backup_directory(), NATIVE_CRASH_FILENAME
+            )
+            crash_file: TextIO = open(crash_path, "w", encoding="utf-8", buffering=1)
+            faulthandler.enable(file=crash_file, all_threads=True)
+            _native_crash_file = crash_file
+        except (OSError, RuntimeError, ValueError):
+            # Diagnostics only: never let their setup stop the application
+            pass
 
 
 def install_thread_exception_hook() -> None:
@@ -2683,9 +3076,9 @@ def install_thread_exception_hook() -> None:
             except Exception:
                 exception_hook(*sys.exc_info())
 
-        self.run = run_with_except_hook
+        self.run = run_with_except_hook  # type: ignore[method-assign]
 
-    threading.Thread.__init__ = init  # type: ignore
+    threading.Thread.__init__ = init  # type: ignore[method-assign]
     threading.Thread._exco_exception_hook_installed = True  # type: ignore[attr-defined]
 
 
@@ -2800,7 +3193,9 @@ def get_used_symbols(code: str) -> Set[str]:
 
         class NameVisitor(ast.NodeVisitor):
             def visit_Name(self, node):
-                if isinstance(node.ctx, ast.Load):  # Only count when reading/using the name
+                if isinstance(
+                    node.ctx, ast.Load
+                ):  # Only count when reading/using the name
                     used_symbols.add(node.id)
                 self.generic_visit(node)
 
@@ -2828,7 +3223,7 @@ def get_used_symbols(code: str) -> Set[str]:
         raise ValueError(f"Invalid Python code: {e}")
 
 
-def analyze_symbol_usage(source_file: str, target_file: str) -> Dict[str, List[str]]:
+def analyze_symbol_usage(source_file: str, target_file: str) -> Dict[str, Any]:
     """
     Analyze which symbols from source_file are used in target_file.
 
@@ -2873,7 +3268,7 @@ def analyze_symbol_usage(source_file: str, target_file: str) -> Dict[str, List[s
     }
 
 
-def print_symbol_analysis(results: Dict[str, List[str]]):
+def print_symbol_analysis(results: Dict[str, Any]) -> None:
     """
     Pretty print the symbol usage analysis results.
     """
@@ -2915,7 +3310,7 @@ def get_module_attributes_detailed(code: str) -> Dict[str, List[str]]:
     """
     try:
         tree = ast.parse(code)
-        result = {
+        result: Dict[str, List[str]] = {
             "functions": [],
             "async_functions": [],
             "classes": [],
@@ -2962,20 +3357,20 @@ def get_module_attributes_detailed(code: str) -> Dict[str, List[str]]:
         raise ValueError(f"Invalid Python code: {e}")
 
 
-def analyze_symbol_usage_detailed(source_file: str, target_file: str) -> Dict[str, any]:
+def analyze_symbol_usage_detailed(source_file: str, target_file: str) -> Dict[str, Any]:
     """
     Enhanced analysis with more detailed information about symbol usage.
     """
-    results = analyze_symbol_usage(source_file, target_file)
+    results: Dict[str, Any] = dict(analyze_symbol_usage(source_file, target_file))
 
     # Read target file for context
     with open(target_file, "r", encoding="utf-8") as f:
         target_code = f.read()
 
     # Find where each used symbol appears in target file
-    symbol_locations = {}
+    symbol_locations: dict[str, list[tuple[int, str]]] = {}
     for symbol in results["used_from_source"]:
-        lines = []
+        lines: list[tuple[int, str]] = []
         for i, line in enumerate(target_code.splitlines(), 1):
             if symbol in line and not line.strip().startswith("#"):
                 lines.append((i, line.strip()))
@@ -2985,13 +3380,15 @@ def analyze_symbol_usage_detailed(source_file: str, target_file: str) -> Dict[st
     return results
 
 
-def print_detailed_analysis(results: Dict[str, any], print_func: callable):
+def print_detailed_analysis(
+    results: Dict[str, Any], print_func: Callable[..., Any]
+) -> None:
     """
     Print detailed analysis with line numbers.
     """
     print_symbol_analysis(results)
 
-    print_func(f"\n📍 Usage locations in target file:")
+    print_func("\n📍 Usage locations in target file:")
     for symbol, locations in results["symbol_locations"].items():
         if locations:
             print_func(f"\n   {symbol}:")

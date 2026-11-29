@@ -47,12 +47,12 @@ class PlainEditor(gui.baseeditor.BaseEditor):
                 # Clean up the lexer
                 self.lexer().setParent(None)
                 self.setLexer(None)
-            except:
+            except Exception:
                 pass
             try:
                 # REPL MESSAGES only clean up
                 self.main_form.repl_messages_tab = None
-            except:
+            except Exception:
                 pass
             # Clean up the decorated mouse press event
             self.mousePressEvent = None  # type: ignore[method-assign, assignment]
@@ -63,7 +63,7 @@ class PlainEditor(gui.baseeditor.BaseEditor):
             # Destroy self
             self.setParent(None)
             self.deleteLater()
-        except:
+        except Exception:
             pass
 
     def __init__(self, parent: Any, main_form: Any) -> None:

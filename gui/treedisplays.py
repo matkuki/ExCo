@@ -8,6 +8,7 @@ For complete license information of the dependencies, check the 'additional_lice
 
 import ast
 import base64
+import collections
 import enum
 import html
 import os
@@ -16,21 +17,25 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 import traceback
 import types
+import functools
 from functools import cmp_to_key
 from pathlib import Path
-from send2trash import send2trash
+
 from typing import *
 
 import components.actionfilter
 import components.internals
 import components.osclipboard
+import components.osicons
 import components.thesquid
 import components.treefilter
 import components.vcsstatus
+import components.watchrelease
 import constants
 import data
 import functions
@@ -50,6 +55,15 @@ if TYPE_CHECKING:
 
 _collator: qt.QCollator = qt.QCollator()
 _collator.setCaseSensitivity(qt.Qt.CaseSensitivity.CaseInsensitive)
+
+
+def send2trash(path: str) -> None:
+    """Move *path* to the recycle bin; the library is imported on first use
+    (it pulls in pywin32 COM, ~17 ms at startup). Kept as a module attribute
+    so tests can patch it."""
+    from send2trash import send2trash as _send2trash
+
+    _send2trash(path)
 
 
 def _component_category(component: str) -> int:
@@ -137,19 +151,30 @@ def _tooltip_text(path: str, size_text: str | None) -> str | None:
 _MAX_DIR_SIZE_ENTRIES: int = 50_000
 
 
-def _scan_directory_size(path: str) -> tuple[int, bool] | None:
+def _scan_directory_size(
+    path: str, should_stop: Callable[[], bool] | None = None
+) -> tuple[int, bool] | None:
     """
     Total regular-file size under *path*, or None when the tree is unreadable.
 
     Returns (total_bytes, truncated); a truncated scan stopped at
-    _MAX_DIR_SIZE_ENTRIES files and so is only a lower bound.
+    _MAX_DIR_SIZE_ENTRIES files and so is only a lower bound. *should_stop*
+    is polled per file, so a cancelled operation does not have to wait for
+    the walk of a huge tree to end; a stopped scan reports itself truncated.
     """
     total: int = 0
     scanned: int = 0
     try:
         for root, _dirs, files in os.walk(path, followlinks=False):
+            # Directories count towards the cap as well: a tree of many empty
+            # (or file-less) directories was otherwise walked to the end.
+            scanned += 1
+            if scanned >= _MAX_DIR_SIZE_ENTRIES:
+                return total, True
             for name in files:
                 if scanned >= _MAX_DIR_SIZE_ENTRIES:
+                    return total, True
+                if should_stop is not None and should_stop():
                     return total, True
                 scanned += 1
                 try:
@@ -159,6 +184,181 @@ def _scan_directory_size(path: str) -> tuple[int, bool] | None:
     except OSError:
         return None
     return total, False
+
+
+# The workers report progress at most this often. One queued signal per file
+# meant 100k small files queued 100k GUI slots, so the bar and the summary
+# trailed the disk by a long way and the window stuttered meanwhile.
+PROGRESS_REPORT_INTERVAL_S: float = 0.05
+# QProgressBar takes a 32-bit range; larger byte totals are shown scaled.
+PROGRESS_BAR_INT_LIMIT: int = 2**31 - 1
+PROGRESS_BAR_SCALED_STEPS: int = 1000
+
+
+# Characters Windows refuses in a file name (the separators are refused on
+# every platform, since a name holding one would move the item elsewhere).
+_WINDOWS_RESERVED_NAME_CHARS: frozenset[str] = frozenset('<>:"|?*')
+
+
+def _invalid_item_name(name: str) -> str | None:
+    """Why *name* cannot be a file or directory name here, or None if it can.
+
+    The explorer joins the typed name onto the item's directory, so a name
+    holding a separator or '..' would rename the item *into another
+    directory* instead of renaming it in place.
+    """
+    if name.strip() == "":
+        return "the name is empty"
+    if "/" in name or "\\" in name:
+        return "the name may not contain '/' or '\\'"
+    if name in (".", ".."):
+        return "'.' and '..' are not names"
+    if os.name == "nt":
+        reserved: set[str] = {
+            char for char in name if char in _WINDOWS_RESERVED_NAME_CHARS
+        }
+        if reserved or any(ord(char) < 32 for char in name):
+            return "the name may not contain any of {}".format(
+                " ".join(sorted(_WINDOWS_RESERVED_NAME_CHARS))
+            )
+        if name != name.rstrip(" ."):
+            return "the name may not end in a space or a dot"
+    return None
+
+
+def _relative_to_directory(path: str, directory: str) -> str:
+    """*path* with the leading *directory* removed, or *path* unchanged.
+
+    Only the prefix is removed: `str.replace` also removed every later
+    occurrence, so '/src/lib/src/x.c' under '/src' became '/lib/x.c'.
+    """
+    if path.startswith(directory):
+        return path[len(directory) :]
+    return path
+
+
+class _HoverWorkers:
+    """A few daemon threads shared by every explorer for hover work.
+
+    Hovering used to start one thread per directory (a recursive size walk)
+    and per image (a thumbnail decode), so sweeping the mouse down a long
+    listing started dozens of concurrent walks that thrashed the disk. Here
+    at most *threads* run at once, the newest request is served first (it is
+    the row under the mouse), and requests beyond *backlog* are dropped
+    oldest-first -- their *on_drop* callback runs on the submitting (GUI)
+    thread, so the caller can forget it was in flight and ask again later.
+    The threads are daemons: an unfinished walk never holds up shutdown.
+    """
+
+    def __init__(self, threads: int, backlog: int) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._pending: list[tuple[Callable[[], None], Callable[[], None] | None]] = []
+        self._free: int = threads
+        self._backlog: int = backlog
+
+    def submit(
+        self, work: Callable[[], None], on_drop: Callable[[], None] | None = None
+    ) -> None:
+        dropped: Callable[[], None] | None = None
+        start: bool = False
+        with self._lock:
+            self._pending.append((work, on_drop))
+            if len(self._pending) > self._backlog:
+                dropped = self._pending.pop(0)[1]
+            if self._free > 0:
+                self._free -= 1
+                start = True
+        if dropped is not None:
+            dropped()
+        if start:
+            threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while True:
+            with self._lock:
+                if not self._pending:
+                    self._free += 1
+                    return
+                work: Callable[[], None] = self._pending.pop()[0]
+            try:
+                work()
+            except Exception:
+                traceback.print_exc()
+
+
+_HOVER: _HoverWorkers = _HoverWorkers(threads=2, backlog=8)
+# Shell icons of executables (see TreeExplorer._os_icon). Not `_HOVER`: its
+# backlog of 8 would drop most of a screenful of .exe rows, which then keep
+# their placeholder until something repaints them. One thread is enough; the
+# shell serialises much of the work anyway.
+_ICONS: _HoverWorkers = _HoverWorkers(threads=1, backlog=256)
+
+
+class _OsIconCache:
+    """Shell icons per file, shared by every explorer, least recently used out.
+
+    An entry is (signature, icon, faded icon), where the signature is the
+    file's (st_mtime_ns, st_size): a rebuilt executable is read again. A
+    failure is cached as a None icon, or a file without an icon would be
+    re-read on every paint. GUI thread only (it holds `QIcon`s).
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit: int = limit
+        self._entries: collections.OrderedDict[
+            str, tuple[tuple[int, int], qt.QIcon | None, qt.QIcon | None]
+        ] = collections.OrderedDict()
+
+    @staticmethod
+    def key(path: str) -> str:
+        return components.vcsstatus.path_key(path)
+
+    def lookup(
+        self, path: str, signature: tuple[int, int]
+    ) -> tuple[bool, qt.QIcon | None]:
+        """(known, icon) of *path* at *signature*.
+
+        An entry of another signature is dropped and reported as unknown.
+        """
+        key: str = self.key(path)
+        entry = self._entries.get(key)
+        if entry is None:
+            return False, None
+        if entry[0] != signature:
+            del self._entries[key]
+            return False, None
+        self._entries.move_to_end(key)
+        return True, entry[1]
+
+    def store(
+        self, path: str, signature: tuple[int, int], icon: qt.QIcon | None
+    ) -> None:
+        key: str = self.key(path)
+        self._entries[key] = (signature, icon, None)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._limit:
+            self._entries.popitem(last=False)
+
+    def faded(self, path: str, signature: tuple[int, int]) -> qt.QIcon | None:
+        """The hidden-row variant of a cached icon, faded once per file."""
+        key: str = self.key(path)
+        entry = self._entries.get(key)
+        if entry is None or entry[0] != signature or entry[1] is None:
+            return None
+        if entry[2] is None:
+            entry = (entry[0], entry[1], functions.change_icon_opacity(entry[1], 0.3))
+            self._entries[key] = entry
+        return entry[2]
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+OS_ICON_CACHE_LIMIT: int = 4096
+_OS_ICON_CACHE: _OsIconCache = _OsIconCache(OS_ICON_CACHE_LIMIT)
 
 
 def remove_readonly(func: Any, path: str, excinfo: Any) -> None:
@@ -193,6 +393,13 @@ class PasteOutcome(NamedTuple):
     # Identifies the explorer that started this paste: other tabs receive the
     # same queued signal but must not report or refresh for someone else's copy.
     owner: object | None = None
+    # Jobs that raised. A failing item no longer stops the rest of the paste;
+    # its traceback is part of *error*.
+    failed: int = 0
+    # (source, destination) of every item a cut actually moved. The explorer
+    # hands them to 'Tools.relocate_open_paths' so open tabs follow: the
+    # file watcher only reports a move into another directory as DELETED.
+    moved: tuple[tuple[str, str], ...] = ()
 
 
 class _DeleteCancelled(Exception):
@@ -217,6 +424,8 @@ class DeleteOutcome(NamedTuple):
     errors: tuple[str, ...] = ()
     deleted_files: tuple[str, ...] = ()
     owner: object | None = None
+    # Directories removed whole: files open in editors may live under them.
+    deleted_directories: tuple[str, ...] = ()
 
 
 def _paste_temp_path(path: str) -> str:
@@ -231,6 +440,28 @@ def _paste_temp_path(path: str) -> str:
     return candidate
 
 
+def _remove_path(path: str) -> bool:
+    """Remove whatever is at *path*: a file, a link, a junction or a tree.
+
+    Returns True when a real directory tree was removed (the caller then
+    pauses briefly before reusing the name, which Windows needs). A link or
+    junction to a directory is removed as a link -- never followed into its
+    target, which `shutil.rmtree` refuses anyway.
+    """
+    is_junction: bool = bool(getattr(os.path, "isjunction", lambda _p: False)(path))
+    if os.path.isdir(path) and not os.path.islink(path) and not is_junction:
+        shutil.rmtree(path, onerror=remove_readonly)
+        return True
+    try:
+        os.remove(path)
+    except OSError:
+        if os.path.isdir(path):
+            os.rmdir(path)  # a directory symlink or junction on Windows
+        else:
+            remove_readonly(os.remove, path, None)  # a read-only file
+    return False
+
+
 class _PasteCoordinator(qt.QObject):
     """Owns the shared progress signals and the app-wide operation guard.
 
@@ -241,26 +472,77 @@ class _PasteCoordinator(qt.QObject):
     releases the guard.
     """
 
-    progress = qt.pyqtSignal(int, int, str, object)
+    # Byte counts travel as Python objects: an `int` signal argument is a
+    # 32-bit C++ int, which silently wrapped any paste or delete over 2 GiB
+    # (6 GiB arrived as done=-2147483648, total=0).
+    progress = qt.pyqtSignal(object, object, str, object)
     finished = qt.pyqtSignal(object)
-    delete_progress = qt.pyqtSignal(int, int, str, object)
+    delete_progress = qt.pyqtSignal(object, object, str, object)
     delete_finished = qt.pyqtSignal(object)
 
     def __init__(self) -> None:
         super().__init__()
         self.busy: bool = False
         self.lock: threading.Lock = threading.Lock()
+        # The running operation, so that quitting can cancel and await it.
+        self.worker: threading.Thread | None = None
+        self.cancel_event: threading.Event | None = None
+        self.operation: str = ""
         # Connected first: the guard is freed before any tab's UI slot runs.
         self.finished.connect(self._on_finished)
         self.delete_finished.connect(self._on_finished)
 
-    @qt.pyqtSlot(object)
-    def _on_finished(self, _outcome: object) -> None:
+    def track(
+        self, worker: threading.Thread, cancel_event: threading.Event, operation: str
+    ) -> None:
+        """Remember the operation that now holds the guard."""
+        with self.lock:
+            self.worker = worker
+            self.cancel_event = cancel_event
+            self.operation = operation
+
+    def release(self) -> None:
+        """Free the guard and forget the operation."""
         with self.lock:
             self.busy = False
+            self.worker = None
+            self.cancel_event = None
+            self.operation = ""
+
+    @qt.pyqtSlot(object)
+    def _on_finished(self, _outcome: object) -> None:
+        self.release()
 
 
 _PASTE: _PasteCoordinator = _PasteCoordinator()
+
+
+def background_operation() -> str | None:
+    """'paste' or 'delete' while a tree explorer operation runs, else None."""
+    worker: threading.Thread | None = _PASTE.worker
+    if worker is None or not worker.is_alive():
+        return None
+    return _PASTE.operation
+
+
+def stop_background_operation(timeout: float) -> bool:
+    """Cancel the running paste or delete and wait up to *timeout* seconds.
+
+    Called when the application quits: the workers are daemon threads, so
+    exiting under one killed it mid-operation -- an overwrite could be cut
+    off after the old item was removed and before the staged copy was renamed
+    into place, leaving only an '.exco-tmp' item. Cancel is cooperative (it
+    is honoured between files), so a single huge file still finishes first;
+    True when the worker stopped within *timeout*.
+    """
+    worker: threading.Thread | None = _PASTE.worker
+    cancel_event: threading.Event | None = _PASTE.cancel_event
+    if worker is None:
+        return True
+    if cancel_event is not None:
+        cancel_event.set()
+    worker.join(timeout)
+    return not worker.is_alive()
 
 
 class _PasteWorker(threading.Thread):
@@ -289,26 +571,48 @@ class _PasteWorker(threading.Thread):
         self.owner: object = owner
         self.pasted: int = 0
         self.cancelled: bool = False
+        self.errors: list[str] = []
+        # Items that raised; an error outside any item is not one of them.
+        self.failed: int = 0
         self._done: int = 0
         self._size: int = 0
+        self._last_report: float = 0.0
+        # Bytes per job from the up-front scan; a same-volume move advances
+        # the bar by the whole job at once.
+        self._sizes: dict[PasteJob, int] = {}
+        # (source, destination) of the cut items that were moved completely.
+        self.moved: list[tuple[str, str]] = []
 
     def run(self) -> None:
-        error: str | None = None
         try:
             self._size = self._scan_size()
-            self._report("")
+            self._report("", force=True)
             for job in self.jobs:
                 if self.cancel_event.is_set():
                     self.cancelled = True
                     break
-                self._paste_job(job)
+                try:
+                    self._paste_job(job)
+                except _PasteCancelled:
+                    raise
+                except Exception:
+                    # One unreadable or locked item no longer abandons the
+                    # items after it, as the delete worker already behaved.
+                    self.errors.append(traceback.format_exc())
+                    self.failed += 1
+                    continue
                 self.pasted += 1
+                if job.is_cut:
+                    self.moved.append((job.source, job.destination))
             if not self.cancelled:
-                self._report("")
+                self._report("", force=True)
         except _PasteCancelled:
             self.cancelled = True
         except BaseException:
-            error = traceback.format_exc()
+            # Deliberately broad: this is the top of a worker thread, which
+            # must always fall through to emit 'finished' below, or the
+            # explorer stays "busy" forever.
+            self.errors.append(traceback.format_exc())
         try:
             _PASTE.finished.emit(
                 PasteOutcome(
@@ -317,40 +621,65 @@ class _PasteWorker(threading.Thread):
                     total=self.total,
                     is_cut=self.is_cut,
                     cancelled=self.cancelled,
-                    error=error,
+                    error="\n".join(self.errors) if self.errors else None,
                     owner=self.owner,
+                    failed=self.failed,
+                    moved=tuple(self.moved),
                 )
             )
         except RuntimeError:
             pass  # no receiver left (only possible during interpreter shutdown)
 
-    def _report(self, name: str) -> None:
+    def _report(self, name: str, force: bool = False) -> None:
+        """Emit progress, at most once per PROGRESS_REPORT_INTERVAL_S unless
+        *force* (the first and the final report always go out)."""
+        now: float = time.monotonic()
+        if not force and now - self._last_report < PROGRESS_REPORT_INTERVAL_S:
+            return
+        self._last_report = now
         try:
             _PASTE.progress.emit(self._done, self._size, name, self.owner)
         except RuntimeError:
             pass  # no receiver left (only possible during interpreter shutdown)
 
+    def _measure(self, job: PasteJob) -> int:
+        """The bytes *job* copies. A cancelled walk returns what it counted."""
+        source: str = job.source
+        size: int = 0
+        if job.is_symlink:
+            return 0
+        if os.path.isdir(source):
+            for root, _dirs, files in os.walk(source, followlinks=False):
+                if self.cancel_event.is_set():
+                    return size
+                for name in files:
+                    try:
+                        size += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        pass
+            return size
+        try:
+            return os.path.getsize(source)
+        except OSError:
+            return 0
+
     def _scan_size(self) -> int:
-        """Total bytes to copy, so the bar can show real progress."""
+        """Total bytes to copy, so the bar can show real progress.
+
+        Cancel is honoured inside the walk too: sizing a huge tree can take
+        longer than copying a small one. A cancelled scan returns early and
+        `run` sees the event before the first job. A cut is not sized here:
+        within one volume it is a rename, and walking its whole tree first
+        would make an instant move slow; `_paste_job` sizes it only if the
+        rename fails and it has to be copied after all.
+        """
         total: int = 0
         for job in self.jobs:
             if self.cancel_event.is_set():
                 break
-            source: str = job.source
-            if job.is_symlink:
-                continue
-            if os.path.isdir(source):
-                for root, _dirs, files in os.walk(source, followlinks=False):
-                    for name in files:
-                        try:
-                            total += os.path.getsize(os.path.join(root, name))
-                        except OSError:
-                            pass
-            else:
-                try:
-                    total += os.path.getsize(source)
-                except OSError:
-                    pass
+            size: int = 0 if job.is_cut else self._measure(job)
+            self._sizes[job] = size
+            total += size
         return total
 
     def _progress_copy2(self, source: str, destination: str) -> None:
@@ -379,33 +708,97 @@ class _PasteWorker(threading.Thread):
         self._done += size
         self._report(os.path.basename(source))
 
+    @staticmethod
+    def _replace_with(temporary: str, destination: str) -> None:
+        """Swap the staged *temporary* in for whatever is at *destination*."""
+        if _remove_path(destination):
+            time.sleep(0.1)  # Windows may still hold the removed tree's name
+        os.rename(temporary, destination)
+
+    def _move_job(self, job: PasteJob) -> bool:
+        """Carry out a cut as a rename. False when that is not possible.
+
+        A rename is instant on one volume, where copy + delete rewrote every
+        byte (a 20 GB folder moved within a drive was copied in full). Across
+        volumes `os.rename` raises before anything changes, and the caller
+        falls back to copy + delete. An overwrite first renames the source to
+        a staging name, so the item being replaced is only removed once the
+        move is certain; a failure after that puts the source back.
+        """
+        if self.cancel_event.is_set():
+            raise _PasteCancelled()
+        source: str = job.source
+        destination: str = job.destination
+        if os.path.lexists(destination):
+            temporary: str = _paste_temp_path(destination)
+            try:
+                os.rename(source, temporary)
+            except OSError:
+                return False
+            try:
+                self._replace_with(temporary, destination)
+            except BaseException:
+                # Cleanup, then re-raise: 'BaseException' on purpose, so the
+                # move is rolled back even when the operation is interrupted.
+                try:
+                    os.rename(temporary, source)
+                except OSError:
+                    pass
+                raise
+        else:
+            try:
+                os.rename(source, destination)
+            except OSError:
+                return False
+        self._done += self._sizes.get(job, 0)
+        self._report(job.name)
+        return True
+
     def _paste_job(self, job: PasteJob) -> None:
+        """Copy (or move) one item, replacing whatever the user chose to
+        overwrite at its destination, whatever kind of item that is."""
+        if job.is_cut:
+            if self._move_job(job):
+                return
+            # The rename was not possible (another volume): it is a copy now,
+            # so it is sized now, and the bar's total grows by it.
+            extra: int = self._measure(job)
+            self._sizes[job] = extra
+            self._size += extra
         source: str = job.source
         destination: str = job.destination
         is_directory: bool = job.itype in (
             TreeExplorer.ItemType.DIRECTORY,
             TreeExplorer.ItemType.BASE_DIRECTORY,
         )
-        if is_directory:
-            if job.is_symlink:
-                if os.path.isdir(destination):
-                    shutil.rmtree(destination, onerror=remove_readonly)
-                    time.sleep(0.1)
-                target: str = os.readlink(source)
-                os.symlink(target, destination)
-            elif os.path.isdir(destination):
-                temporary: str = _paste_temp_path(destination)
+        exists: bool = os.path.lexists(destination)
+        temporary: str
+        if job.is_symlink:
+            target: str = os.readlink(source)
+            if exists:
+                # Staged: creating a link fails on Windows without Developer
+                # Mode, and the item being overwritten must survive that.
+                temporary = _paste_temp_path(destination)
+                os.symlink(target, temporary, target_is_directory=is_directory)
+                self._replace_with(temporary, destination)
+            else:
+                os.symlink(target, destination, target_is_directory=is_directory)
+        elif is_directory:
+            if exists:
+                # Staged, so the item being overwritten -- a directory, a file
+                # or a link of the same name -- survives a failed copy.
+                temporary = _paste_temp_path(destination)
                 try:
                     shutil.copytree(
                         source, temporary, copy_function=self._progress_copy2
                     )
                 except BaseException:
+                    # Cleanup, then re-raise: 'BaseException' on purpose, so
+                    # the half-made copy is removed even when interrupted.
                     if os.path.isdir(temporary):
                         shutil.rmtree(temporary, onerror=remove_readonly)
                     raise
-                shutil.rmtree(destination, onerror=remove_readonly)
-                time.sleep(0.1)
-                os.rename(temporary, destination)
+                self._replace_with(temporary, destination)
             else:
                 try:
                     shutil.copytree(
@@ -415,24 +808,28 @@ class _PasteWorker(threading.Thread):
                     if os.path.isdir(destination):
                         shutil.rmtree(destination, onerror=remove_readonly)
                     raise
-            if job.is_cut:
-                if job.is_symlink:
-                    os.remove(source)
-                else:
-                    shutil.rmtree(source, onerror=remove_readonly)
+        elif exists and (os.path.isdir(destination) or os.path.islink(destination)):
+            # shutil.copy onto a directory copies *into* it, and onto a link
+            # writes through to the link's target: stage and swap instead.
+            temporary = _paste_temp_path(destination)
+            try:
+                self._copy_file(source, temporary)
+            except BaseException:
+                # Cleanup, then re-raise: 'BaseException' on purpose, so the
+                # half-made copy is removed even when interrupted.
+                if os.path.lexists(temporary):
+                    os.remove(temporary)
+                raise
+            self._replace_with(temporary, destination)
         else:
-            if job.is_symlink:
-                target = os.readlink(source)
-                os.symlink(target, destination)
-            else:
-                try:
-                    self._copy_file(source, destination)
-                except _PasteCancelled:
-                    if os.path.lexists(destination):
-                        os.remove(destination)
-                    raise
-            if job.is_cut:
-                os.remove(source)
+            try:
+                self._copy_file(source, destination)
+            except _PasteCancelled:
+                if os.path.lexists(destination):
+                    os.remove(destination)
+                raise
+        if job.is_cut:
+            _remove_path(source)
 
 
 class _DeleteWorker(threading.Thread):
@@ -458,13 +855,18 @@ class _DeleteWorker(threading.Thread):
         self.cancelled: bool = False
         self.errors: list[str] = []
         self.deleted_files: list[str] = []
+        self.deleted_directories: list[str] = []
         self._done: int = 0
         self._size: int = 0
+        self._last_report: float = 0.0
+        # Sizes from the up-front scan, so a recycle-bin delete does not walk
+        # each tree a second time just to advance the bar.
+        self._sizes: dict[DeleteJob, int] = {}
 
     def run(self) -> None:
         try:
             self._size = self._scan_size()
-            self._report("")
+            self._report("", force=True)
             for job in self.jobs:
                 if self.cancel_event.is_set():
                     self.cancelled = True
@@ -474,16 +876,22 @@ class _DeleteWorker(threading.Thread):
                 except _DeleteCancelled:
                     raise
                 except BaseException:
+                    # Worker thread: record the failure and go on with the
+                    # next item (see the outer handler for why it is broad).
                     self.errors.append(traceback.format_exc())
                     continue
                 self.deleted += 1
                 if job.itype == TreeExplorer.ItemType.FILE:
                     self.deleted_files.append(job.path)
+                else:
+                    self.deleted_directories.append(job.path)
             if not self.cancelled:
-                self._report("")
+                self._report("", force=True)
         except _DeleteCancelled:
             self.cancelled = True
         except BaseException:
+            # Deliberately broad, as in the paste worker: always reach the
+            # 'delete_finished' emit below.
             self.errors.append(traceback.format_exc())
         try:
             _PASTE.delete_finished.emit(
@@ -494,27 +902,44 @@ class _DeleteWorker(threading.Thread):
                     errors=tuple(self.errors),
                     deleted_files=tuple(self.deleted_files),
                     owner=self.owner,
+                    deleted_directories=tuple(self.deleted_directories),
                 )
             )
         except RuntimeError:
             pass  # no receiver left (only possible during interpreter shutdown)
 
-    def _report(self, name: str) -> None:
+    def _report(self, name: str, force: bool = False) -> None:
+        """Emit progress, at most once per PROGRESS_REPORT_INTERVAL_S unless
+        *force* (the first and the final report always go out)."""
+        now: float = time.monotonic()
+        if not force and now - self._last_report < PROGRESS_REPORT_INTERVAL_S:
+            return
+        self._last_report = now
         try:
             _PASTE.delete_progress.emit(self._done, self._size, name, self.owner)
         except RuntimeError:
             pass  # no receiver left (only possible during interpreter shutdown)
 
     def _job_size(self, job: DeleteJob) -> int:
+        """The bytes *job* frees, measured once and cached for the bar."""
+        cached: int | None = self._sizes.get(job)
+        if cached is not None:
+            return cached
+        size: int = 0
         if job.is_symlink:
-            return 0
-        if os.path.isdir(job.path):
-            scanned: tuple[int, bool] | None = _scan_directory_size(job.path)
-            return scanned[0] if scanned is not None else 0
-        try:
-            return os.path.getsize(job.path)
-        except OSError:
-            return 0
+            size = 0
+        elif os.path.isdir(job.path):
+            scanned: tuple[int, bool] | None = _scan_directory_size(
+                job.path, self.cancel_event.is_set
+            )
+            size = scanned[0] if scanned is not None else 0
+        else:
+            try:
+                size = os.path.getsize(job.path)
+            except OSError:
+                size = 0
+        self._sizes[job] = size
+        return size
 
     def _scan_size(self) -> int:
         total: int = 0
@@ -931,18 +1356,32 @@ class TreeViewBase(qt.QTreeView):
         ) -> None:
             super().initStyleOption(option, index)
             # A tab that offers `_vcs_decoration` (the explorer) tints a row
-            # and suffixes its state letter. This is done here, on the option,
-            # and never in the model: a model write raises itemChanged, which
-            # the explorer reads as a rename. sizeHint() goes through this
-            # too, so the painted width and the scroll range agree.
+            # and suffixes its state letter, and one that offers `_os_icon`
+            # paints an executable with its shell icon. This is done here, on
+            # the option, and never in the model: a model write raises
+            # itemChanged, which the explorer reads as a rename. sizeHint()
+            # goes through this too, so the painted width and the scroll
+            # range agree.
             view: qt.QWidget | None = option.widget  # type: ignore[assignment]
             tab: Any = view.parent() if view is not None else None
+            os_icon: Any = getattr(tab, "_os_icon", None)
             decorate: Any = getattr(tab, "_vcs_decoration", None)
+            if os_icon is None and decorate is None:
+                return
             model: qt.QAbstractItemModel | None = index.model()
-            if decorate is None or not isinstance(model, qt.QStandardItemModel):
+            if not isinstance(model, qt.QStandardItemModel):
                 return
             item: qt.QStandardItem | None = model.itemFromIndex(index)
             if item is None:
+                return
+            if os_icon is not None:
+                icon: qt.QIcon | None = os_icon(item)
+                if icon is not None:
+                    option.icon = icon
+                    option.features |= (
+                        qt.QStyleOptionViewItem.ViewItemFeature.HasDecoration
+                    )
+            if decorate is None:
                 return
             decoration: tuple[str, qt.QColor] | None = decorate(item)
             if decoration is None:
@@ -1056,6 +1495,11 @@ class TreeViewBase(qt.QTreeView):
         self.key_release_lock = False
 
 
+# Rows built per event-loop pass when a found-files tree is constructed on
+# the GUI thread (TreeDisplay._add_items_to_tree).
+ITEMS_BUILD_CHUNK: int = 2000
+
+
 class Directory:
     """
     Object for holding directory/file information when building directory trees
@@ -1100,6 +1544,9 @@ class TreeDisplay(TreeTabBase):
     bound_tab: Any = None
     worker_thread: qt.QThread | None = None
     open_in_explorer_text: str = "Open in explorer"
+    # Identifies the found-files build in progress; replaced (or cleared with
+    # the model) to stop an older chunked build.
+    _items_build_token: object | None = None
     # Attributes specific to the display data
     bound_node_tab: Any = None
     # Node icons
@@ -1116,13 +1563,13 @@ class TreeDisplay(TreeTabBase):
             # Clean up the tree model
             try:
                 self.clean_model()
-            except:
+            except Exception:
                 pass
             # Disconnect signals
             try:
                 self.doubleClicked.disconnect()
                 self.expanded.disconnect()
-            except:
+            except Exception:
                 pass
             # Let go of the rows the filter hid
             try:
@@ -1135,7 +1582,7 @@ class TreeDisplay(TreeTabBase):
                 watched = self.__file_watcher.directories()
                 if watched:
                     self.__file_watcher.removePaths(watched)
-            except:
+            except Exception:
                 pass
             # Clean up main references
             self.main_form.node_tree_tab = None
@@ -1154,7 +1601,7 @@ class TreeDisplay(TreeTabBase):
             # Clean up self
             self.setParent(None)
             self.deleteLater()
-        except:
+        except Exception:
             pass
 
     def parent_destroyed(self, event: qt.QEvent) -> None:
@@ -1228,10 +1675,10 @@ class TreeDisplay(TreeTabBase):
             "nothing": functions.create_icon("various/node_unknown.png"),
             "unknown": functions.create_icon("various/node_unknown.png"),
         }
-        self.python_icon = functions.create_icon("language_icons/logo_python.png")
-        self.nim_icon = functions.create_icon("language_icons/logo_nim.png")
-        self.c_icon = functions.create_icon("language_icons/logo_c.png")
-        self.cpp_icon = functions.create_icon("language_icons/logo_cpp.png")
+        self.python_icon = functions.create_icon("language_icons/python-original.svg")
+        self.nim_icon = functions.create_icon("language_icons/nim-original.svg")
+        self.c_icon = functions.create_icon("language_icons/c-original.svg")
+        self.cpp_icon = functions.create_icon("language_icons/cplusplus-original.svg")
         # File searching icons
         self.file_icon = functions.create_icon("tango_icons/file.png")
         self.folder_icon = functions.create_icon("tango_icons/folder.png")
@@ -1251,10 +1698,22 @@ class TreeDisplay(TreeTabBase):
 
         # File system watcher for auto-refresh
         self._current_directory = None
-        self._dir_watch_timer = None
-        self._refresh_in_progress = False
+        self._dir_watch_timer: qt.QTimer | None = None
+        # When the last watcher refresh started (time.monotonic), for the
+        # minimum interval between refreshes (see __directory_changed).
+        self._last_dir_refresh: float = 0.0
         self.__file_watcher = qt.QFileSystemWatcher(self)
         self.__file_watcher.directoryChanged.connect(self.__directory_changed)
+        # Let go of the watch while Ex.Co. renames an ancestor directory
+        # (see components/watchrelease.py).
+        components.watchrelease.register(self)
+
+    def release_watches_under(self, path: str) -> list[str]:
+        """Stop watching the shown directory if it lies on or below *path*."""
+        return components.watchrelease.release_qt_watcher(self.__file_watcher, path)
+
+    def restore_watches(self, directories: list[str]) -> None:
+        components.watchrelease.restore_qt_watcher(self.__file_watcher, directories)
 
     def update_icon_size(self) -> None:
         self.setIconSize(
@@ -1265,22 +1724,38 @@ class TreeDisplay(TreeTabBase):
         )
 
     def __directory_changed(self, path: str) -> None:
-        """Trigger a debounced refresh when the watched directory changes."""
+        """Arrange one refresh for the changes seen so far.
+
+        Same policy as TreeExplorer.__schedule_watch_reload: a pending
+        refresh already covers a new event, so the timer is never restarted,
+        and refreshes are at least WATCH_RELOAD_MIN_INTERVAL_MS apart. The
+        timer used to be stopped and restarted on every event, so a directory
+        that kept changing (a build writing its output) postponed the refresh
+        for as long as the stream lasted -- and each refresh is a full
+        recursive walk of the tree.
+
+        Only the top directory is watched (QFileSystemWatcher is not
+        recursive), so a change deeper in the shown tree does not refresh it.
+        """
         if self._current_directory is None:
             return
-        if self._refresh_in_progress:
-            return
-        if self._dir_watch_timer is not None:
-            self._dir_watch_timer.stop()
-        else:
+        if self._dir_watch_timer is None:
             self._dir_watch_timer = qt.QTimer(self)
             self._dir_watch_timer.setSingleShot(True)
             self._dir_watch_timer.timeout.connect(self.__refresh_directory)
-        self._dir_watch_timer.start(100)
+        if self._dir_watch_timer.isActive():
+            return
+        since_last_ms: float = (time.monotonic() - self._last_dir_refresh) * 1000
+        delay: int = max(
+            WATCH_RELOAD_DEBOUNCE_MS,
+            int(WATCH_RELOAD_MIN_INTERVAL_MS - since_last_ms),
+        )
+        self._dir_watch_timer.start(delay)
 
     def __refresh_directory(self) -> None:
         """Re-display the current directory after a filesystem change."""
         if self._current_directory is not None:
+            self._last_dir_refresh = time.monotonic()
             self.display_directory_tree(self._current_directory)
 
     def get_node_icon(self, icon_name: str) -> qt.QIcon:
@@ -1340,7 +1815,7 @@ class TreeDisplay(TreeTabBase):
                     path = item.full_name
                     try:
                         result = functions.open_item_in_explorer(path)
-                    except:
+                    except Exception:
                         result = False
                     if result == False:
                         self.main_form.display.repl_display_error(
@@ -1486,8 +1961,8 @@ class TreeDisplay(TreeTabBase):
                         if data.platform == "Windows":
                             os.startfile(item.full_name)
                         else:
-                            subprocess.call(["xdg-open", item.full_name])
-                    except:
+                            subprocess.Popen(["xdg-open", item.full_name])
+                    except Exception:
                         self.main_form.display.repl_display_error(
                             traceback.format_exc()
                         )
@@ -1537,7 +2012,7 @@ class TreeDisplay(TreeTabBase):
                         "Open with Markdown Viewer", self.tree_menu
                     )
                     action_open_markdown.triggered.connect(open_markdown)
-                    icon = functions.create_icon("tango_icons/markdown.png")
+                    icon = functions.create_icon("language_icons/markdown-original.svg")
                     action_open_markdown.setIcon(icon)
                     self.tree_menu.addAction(action_open_markdown)
 
@@ -1548,7 +2023,7 @@ class TreeDisplay(TreeTabBase):
                     path = item.full_name
                     try:
                         result = functions.open_item_in_explorer(path)
-                    except:
+                    except Exception:
                         result = False
                     if result == False:
                         self.main_form.display.repl_display_error(
@@ -1646,7 +2121,7 @@ class TreeDisplay(TreeTabBase):
                     cb = data.application.clipboard()
                     cb.clear(mode=cb.Mode.Clipboard)
                     cb.setText(item_text.split()[0], mode=cb.Mode.Clipboard)
-                except:
+                except Exception:
                     pass
 
             def open_document() -> None:
@@ -2093,7 +2568,7 @@ class TreeDisplay(TreeTabBase):
             try:
                 line_number = int(re.search(r"line (\d+)", str(parse_error)).group(1))  # type: ignore[union-attr]
                 item_error_msg.line_number = line_number  # type: ignore[attr-defined]
-            except:
+            except Exception:
                 pass
             tree_model.appendRow(item_error_msg)
             return
@@ -2762,6 +3237,8 @@ class TreeDisplay(TreeTabBase):
         show_nim_node(tree_model, None, nim_nodes)  # type: ignore[arg-type]
 
     def clean_model(self) -> None:
+        # Whatever is still being built belongs to the model about to go.
+        self._items_build_token = None
         if self.model() is not None:
             self.model().setParent(None)  # type: ignore[union-attr]
             self.setModel(None)
@@ -2851,23 +3328,42 @@ class TreeDisplay(TreeTabBase):
         tree_model.appendRow(item_replace_text)
         return tree_model
 
-    def _sort_item_list(self, items: list, base_directory: str) -> list:
+    def _sort_item_list(
+        self,
+        items: list,
+        base_directory: str,
+        should_stop: Callable[[], bool] | None = None,
+        files_out: set[str] | None = None,
+    ) -> list:
         """
         Helper function for sorting a file/directory list so that
-        all of the directories are before any files in the list
+        all of the directories are before any files in the list.
+
+        *should_stop* is polled per item (a stopped sort returns []), and
+        *files_out*, when given, receives the items found to be files, so the
+        caller does not stat every path a second time.
         """
-        sorted_directories = []
-        sorted_files = []
+        sorted_directories: list[str] = []
+        # Membership is tested against a set: the list lookup made this
+        # quadratic, which froze the GUI on a large find-in-files result.
+        seen_directories: set[str] = set()
+        sorted_files: list[str] = []
         for item in items:
-            _dir = None
-            if os.path.isdir(item):
+            if should_stop is not None and should_stop():
+                return []
+            _dir: str
+            is_directory: bool = os.path.isdir(item)
+            if is_directory:
                 _dir = item
             else:
                 _dir = os.path.dirname(item)
-            if not _dir in sorted_directories:
+            if _dir not in seen_directories:
+                seen_directories.add(_dir)
                 sorted_directories.append(_dir)
-            if os.path.isfile(item):
+            if not is_directory and os.path.isfile(item):
                 sorted_files.append(item)
+                if files_out is not None:
+                    files_out.add(item)
         # Remove the base directory from the directory list, it is not needed
         if base_directory in sorted_directories:
             sorted_directories.remove(base_directory)
@@ -2882,7 +3378,14 @@ class TreeDisplay(TreeTabBase):
         self, tree_model: qt.QStandardItemModel, directory: str, items: list
     ) -> None:
         """
-        Helper function for adding files to a tree view
+        Add the found *items* (paths) under *directory* to *tree_model*.
+
+        The worker thread only does the file-system part -- sorting and
+        telling files from directories -- and hands back plain data. The
+        QStandardItems, icons and fonts are built here on the GUI thread, a
+        chunk per event-loop pass so a huge result does not freeze the
+        window: Qt does not support QPixmap/QIcon outside the GUI thread, and
+        `functions.create_icon` also fills a cache shared with it.
         """
         label_brush = qt.QBrush(
             qt.QColor(settings.get_theme()["fonts"]["singlequotedstring"]["color"])
@@ -2892,157 +3395,148 @@ class TreeDisplay(TreeTabBase):
             settings.get("current_font_size"),
             qt.QFont.Weight.Bold,
         )
-        # Check if any files were found
-        if items != []:
-
-            def add_items(
-                directory: str,
-                items: list,
-                cancel_flag: Callable[[], bool] = lambda: False,
-            ) -> Optional[tuple[qt.QStandardItem, Directory]]:
-                # Set the UNIX file format to the directory
-                directory = directory.replace("\\", "/")
-                """
-                Adding the files
-                """
-                item_brush = qt.QBrush(
-                    qt.QColor(settings.get_theme()["fonts"]["default"]["color"])
-                )
-                item_font = settings.get_current_font()
-                # Create the base directory item that will hold all of the found files
-                item_base_directory = qt.QStandardItem(directory)
-                item_base_directory.setEditable(False)
-                item_base_directory.setForeground(label_brush)
-                item_base_directory.setFont(label_font)
-                item_base_directory.setIcon(self.folder_icon)
-                # Add an indicating attribute that shows the item is a directory.
-                # It's a python object, attributes can be added dynamically!
-                item_base_directory.is_base = True  # type: ignore[attr-defined]
-                item_base_directory.full_name = directory  # type: ignore[attr-defined]
-                # Create the base directory object that will hold everything else
-                base_directory = Directory(item_base_directory)
-                # Create the files that will be added last directly to the base directory
-                base_files = {}
-                # Sort the the item list so that all of the directories are before the files
-                sorted_items = self._sort_item_list(items, directory)
-                # Loop through the files while creating the directory tree
-                for item_with_path in sorted_items:
-                    if cancel_flag():
-                        return None
-
-                    if os.path.isfile(item_with_path):
-                        file = item_with_path.replace(directory, "")
-                        file_name = os.path.basename(file)
-                        directory_name = os.path.dirname(file)
-                        # Strip the first "/" from the files directory
-                        if directory_name.startswith("/"):
-                            directory_name = directory_name[1:]
-                        # Initialize the file item
-                        item_file = qt.QStandardItem(file_name)
-                        item_file.setEditable(False)
-                        item_file.setForeground(item_brush)
-                        item_file.setFont(item_font)
-                        file_type = functions.get_file_type(file_name)
-                        item_file.setIcon(functions.get_language_file_icon(file_type))  # type: ignore[arg-type]
-                        # Add an atribute that will hold the full file name to the QStandartItem.
-                        # It's a python object, attributes can be added dynamically!
-                        item_file.full_name = item_with_path  # type: ignore[attr-defined]
-                        # Check if the file is in the base directory
-                        if directory_name == "":
-                            # Store the file item for adding to the bottom of the tree
-                            base_files[file_name] = item_file
-                        else:
-                            # Check the previous file items directory structure
-                            parsed_directory_list = directory_name.split("/")
-                            # Create the new directories
-                            current_directory = base_directory
-                            for dir in parsed_directory_list:
-                                # Check if the current loop directory already exists
-                                if dir in current_directory.directories:
-                                    current_directory = current_directory.directories[
-                                        dir
-                                    ]
-                            # Add the file to the directory
-                            current_directory.add_file(file_name, item_file)
-                    else:
-                        directory_name = item_with_path.replace(directory, "")
-                        # Strip the first "/" from the files directory
-                        if directory_name.startswith("/"):
-                            directory_name = directory_name[1:]
-                        # Check the previous file items directory structure
-                        parsed_directory_list = directory_name.split("/")
-                        # Create the new directories
-                        current_directory = base_directory
-                        for dir in parsed_directory_list:
-                            if cancel_flag():
-                                return None
-
-                            # Check if the current loop directory already exists
-                            if dir in current_directory.directories:
-                                current_directory = current_directory.directories[dir]
-                            else:
-                                # Create the new directory item
-                                item_new_directory = qt.QStandardItem(dir)
-                                item_new_directory.setEditable(False)
-                                item_new_directory.setIcon(self.folder_icon)
-                                item_new_directory.setForeground(item_brush)
-                                item_new_directory.setFont(item_font)
-                                # Add an indicating attribute that shows the item is a directory.
-                                # It's a python object, attributes can be added dynamically!
-                                item_new_directory.is_dir = True  # type: ignore[attr-defined]
-                                item_new_directory.full_name = item_with_path  # type: ignore[attr-defined]
-                                current_directory = current_directory.add_directory(
-                                    dir, item_new_directory
-                                )
-                # Add the base level files from the stored dictionary, first sort them
-                for file_key in sorted(base_files, key=_sort_key):
-                    base_directory.add_file(file_key, base_files[file_key])
-                return item_base_directory, base_directory
-
-            class ProcessThread(qt.QThread):
-                finished = qt.pyqtSignal(object, object)
-                stop_flag = False
-
-                def stop(self) -> None:
-                    self.stop_flag = True
-
-                def stopped(self) -> bool:
-                    return self.stop_flag
-
-                def run(self) -> None:
-                    result = add_items(directory, items, self.stopped)
-                    if result == None:
-                        return None
-                    item_base_directory, base_directory = result
-                    self.finished.emit(item_base_directory, base_directory)
-
-            @qt.pyqtSlot(object, object)
-            def completed(directory_base: Any, base_directory: Any) -> None:
-                tree_model.appendRow(directory_base)
-                # Check if the TreeDisplay underlying C++ object is alive
-                if self._parent is None:
-                    return
-                # Expand the base directory item
-                self.expand(directory_base.index())
-                # Resize the header so the horizontal scrollbar will have the correct width
-                self.resize_horizontal_scrollbar()
-                # Hide the wait animation
-                if self._parent is not None:
-                    self._parent._set_wait_animation(self._parent.indexOf(self), False)  # type: ignore[attr-defined]
-
-            if self.worker_thread is not None:
-                self.worker_thread.wait()
-            self.worker_thread = ProcessThread()
-            self.worker_thread.setTerminationEnabled(True)
-            self.worker_thread.finished.connect(completed)
-            self.worker_thread.start()
-        else:
+        # A newer listing supersedes this one, including its chunked build.
+        self._items_build_token = token = object()
+        if items == []:
             item_no_files_found = qt.QStandardItem("No items found")
             item_no_files_found.setEditable(False)
             item_no_files_found.setIcon(self.get_node_icon("nothing"))
             item_no_files_found.setForeground(label_brush)
             item_no_files_found.setFont(label_font)
             tree_model.appendRow(item_no_files_found)
+            return
+        # Set the UNIX file format to the directory
+        directory = directory.replace("\\", "/")
+        sort_item_list = self._sort_item_list
+
+        class ProcessThread(qt.QThread):
+            finished = qt.pyqtSignal(object)
+            stop_flag = False
+
+            def stop(self) -> None:
+                self.stop_flag = True
+
+            def stopped(self) -> bool:
+                return self.stop_flag
+
+            def run(self) -> None:
+                # Plain data only: (path, is_file) in display order. The sort
+                # is the expensive part (a stat per path), so it is what has
+                # to stop when a newer listing asks the thread to.
+                files: set[str] = set()
+                ordered: list[str] = sort_item_list(
+                    items, directory, self.stopped, files
+                )
+                if self.stop_flag:
+                    return
+                plan: list[tuple[str, bool]] = [
+                    (item_with_path, item_with_path in files)
+                    for item_with_path in ordered
+                ]
+                self.finished.emit(plan)
+
+        def build(plan: list[tuple[str, bool]]) -> Iterator[None]:
+            """Build the rows of *plan*, yielding between chunks."""
+            item_brush = qt.QBrush(
+                qt.QColor(settings.get_theme()["fonts"]["default"]["color"])
+            )
+            item_font = settings.get_current_font()
+            # Create the base directory item that will hold all of the found files
+            item_base_directory = qt.QStandardItem(directory)
+            item_base_directory.setEditable(False)
+            item_base_directory.setForeground(label_brush)
+            item_base_directory.setFont(label_font)
+            item_base_directory.setIcon(self.folder_icon)
+            # Python attributes on the item mark it as the base directory.
+            item_base_directory.is_base = True  # type: ignore[attr-defined]
+            item_base_directory.full_name = directory  # type: ignore[attr-defined]
+            base_directory = Directory(item_base_directory)
+            # Files directly in the base directory are added last, sorted
+            base_files: dict[str, qt.QStandardItem] = {}
+            for index, (item_with_path, is_file) in enumerate(plan):
+                if index % ITEMS_BUILD_CHUNK == ITEMS_BUILD_CHUNK - 1:
+                    yield
+                if is_file:
+                    file = _relative_to_directory(item_with_path, directory)
+                    file_name = os.path.basename(file)
+                    directory_name = os.path.dirname(file)
+                    # Strip the first "/" from the files directory
+                    if directory_name.startswith("/"):
+                        directory_name = directory_name[1:]
+                    item_file = qt.QStandardItem(file_name)
+                    item_file.setEditable(False)
+                    item_file.setForeground(item_brush)
+                    item_file.setFont(item_font)
+                    file_type = functions.get_file_type(file_name, check_content=False)
+                    item_file.setIcon(functions.get_language_file_icon(file_type))  # type: ignore[arg-type]
+                    # The full path rides on the item as a Python attribute.
+                    item_file.full_name = item_with_path  # type: ignore[attr-defined]
+                    if directory_name == "":
+                        base_files[file_name] = item_file
+                    else:
+                        current_directory = base_directory
+                        for dir in directory_name.split("/"):
+                            if dir in current_directory.directories:
+                                current_directory = current_directory.directories[dir]
+                        current_directory.add_file(file_name, item_file)
+                else:
+                    directory_name = _relative_to_directory(item_with_path, directory)
+                    if directory_name.startswith("/"):
+                        directory_name = directory_name[1:]
+                    current_directory = base_directory
+                    for dir in directory_name.split("/"):
+                        if dir in current_directory.directories:
+                            current_directory = current_directory.directories[dir]
+                        else:
+                            item_new_directory = qt.QStandardItem(dir)
+                            item_new_directory.setEditable(False)
+                            item_new_directory.setIcon(self.folder_icon)
+                            item_new_directory.setForeground(item_brush)
+                            item_new_directory.setFont(item_font)
+                            item_new_directory.is_dir = True  # type: ignore[attr-defined]
+                            item_new_directory.full_name = item_with_path  # type: ignore[attr-defined]
+                            current_directory = current_directory.add_directory(
+                                dir, item_new_directory
+                            )
+            for file_key in sorted(base_files, key=_sort_key):
+                base_directory.add_file(file_key, base_files[file_key])
+            # Attached only when complete, so the view never lays out a
+            # half-built tree.
+            tree_model.appendRow(item_base_directory)
+            if self._parent is None:
+                return
+            self.expand(item_base_directory.index())
+            self.resize_horizontal_scrollbar()
+            self._parent._set_wait_animation(self._parent.indexOf(self), False)  # type: ignore[attr-defined]
+
+        @qt.pyqtSlot(object)
+        def completed(plan: list[tuple[str, bool]]) -> None:
+            if token is not self._items_build_token or self._parent is None:
+                return
+            steps: Iterator[None] = build(plan)
+
+            def step() -> None:
+                if token is not self._items_build_token:
+                    return  # a newer listing took over
+                try:
+                    next(steps)
+                except StopIteration:
+                    return
+                except RuntimeError:
+                    return  # the model or the tab was deleted meanwhile
+                qt.QTimer.singleShot(0, step)
+
+            step()
+
+        if self.worker_thread is not None:
+            # Stop it first: a bare wait() blocked the GUI thread until
+            # the previous build had finished on its own.
+            self.worker_thread.stop()  # type: ignore[attr-defined]
+            self.worker_thread.wait()
+        self.worker_thread = ProcessThread()
+        self.worker_thread.setTerminationEnabled(True)
+        self.worker_thread.finished.connect(completed)
+        self.worker_thread.start()
 
     def _add_items_with_lines_to_tree(
         self, tree_model: qt.QStandardItemModel, directory: str, items: dict
@@ -3081,7 +3575,7 @@ class TreeDisplay(TreeTabBase):
             # Loop through the files while creating the directory tree
             for item_with_path in sorted_items:
                 if os.path.isfile(item_with_path):
-                    file = item_with_path.replace(directory, "")
+                    file = _relative_to_directory(item_with_path, directory)
                     file_name = os.path.basename(file)
                     directory_name = os.path.dirname(file)
                     # Strip the first "/" from the files directory
@@ -3090,7 +3584,7 @@ class TreeDisplay(TreeTabBase):
                     # Initialize the file item
                     item_file = qt.QStandardItem(file_name)
                     item_file.setEditable(False)
-                    file_type = functions.get_file_type(file_name)
+                    file_type = functions.get_file_type(file_name, check_content=False)
                     item_file.setIcon(functions.get_language_file_icon(file_type))  # type: ignore[arg-type]
                     item_file.setForeground(item_brush)
                     item_file.setFont(item_font)
@@ -3126,7 +3620,7 @@ class TreeDisplay(TreeTabBase):
                         # Add the file to the directory
                         current_directory.add_file(file_name, item_file)
                 else:
-                    directory_name = item_with_path.replace(directory, "")
+                    directory_name = _relative_to_directory(item_with_path, directory)
                     # Strip the first "/" from the files directory
                     if directory_name.startswith("/"):
                         directory_name = directory_name[1:]
@@ -3173,20 +3667,24 @@ class TreeDisplay(TreeTabBase):
         """
         # Store the current directory for auto-refresh
         self._current_directory = directory  # type: ignore[assignment]
-        # Update the file watcher to watch this directory
-        self._refresh_in_progress = True
+        # Update the file watcher to watch this directory. (No mute flag is
+        # needed around this: QFileSystemWatcher never emits from inside
+        # removePaths/addPath.)
         watched = self.__file_watcher.directories()
         if watched:
             self.__file_watcher.removePaths(watched)
-        if os.path.isdir(directory):
-            self.__file_watcher.addPath(directory)
-        self._refresh_in_progress = False
+        if os.path.isdir(directory) and not self.__file_watcher.addPath(directory):
+            print(
+                "ExCo: cannot watch '{}' for changes; the tree will not "
+                "refresh on its own.".format(directory),
+                file=sys.stderr,
+            )
         # Set the tree display type to FILES
         self.set_display_type(constants.TreeDisplayType.FILES)
         # Create the walk generator that returns all files/subdirectories
         try:
             walk_generator = os.walk(directory)
-        except:
+        except Exception:
             self.main_form.display.repl_display_message(
                 "Invalid directory!", message_type=constants.MessageType.ERROR
             )
@@ -3232,6 +3730,10 @@ class TreeDisplay(TreeTabBase):
             parent._set_wait_animation(parent.indexOf(self), False)
 
         if self.worker_thread is not None:
+            # Stop it first: a bare wait() blocked the GUI thread until the
+            # previous walk -- of a whole drive, possibly -- had finished.
+            # The file watcher lands here 100 ms after any change.
+            self.worker_thread.stop()  # type: ignore[attr-defined]
             self.worker_thread.wait()
         self._parent._set_wait_animation(self._parent.indexOf(self), True)  # type: ignore[attr-defined]
         self.worker_thread = ProcessThread()
@@ -3308,6 +3810,24 @@ class TreeDisplay(TreeTabBase):
                 else:
                     self.error.emit(found_items)
 
+        # Each search gets a generation number, and its result handlers act
+        # only while their generation is still the newest. Starting a search
+        # while another runs stops the old thread, and
+        # 'find_files_with_text_enum' then returns "Search canceled!", which
+        # the old thread emitted as an error. That queued signal reached the
+        # GUI thread *after* the new search had started. It showed a bogus
+        # error, wrote an error row into the abandoned model, and its
+        # 'reset()' hid the *new* search's wait animation. Disconnecting the
+        # old thread (below) is not enough on its own, because a queued
+        # signal that was already posted is still delivered.
+        self._find_in_files_generation: int = (
+            getattr(self, "_find_in_files_generation", 0) + 1
+        )
+        search_generation: int = self._find_in_files_generation
+
+        def is_current_search() -> bool:
+            return search_generation == self._find_in_files_generation
+
         def reset() -> None:
             # Resize the header so the horizontal scrollbar will have the correct width
             self.resize_horizontal_scrollbar()
@@ -3316,6 +3836,9 @@ class TreeDisplay(TreeTabBase):
                 self._parent._set_wait_animation(self._parent.indexOf(self), False)  # type: ignore[attr-defined]
 
         def completed(found_items: dict) -> None:
+            # A superseded search must not touch the tree or the spinner
+            if not is_current_search():
+                return
             # Check if the TreeDisplay underlying C++ object is alive
             if self._parent is None:
                 reset()
@@ -3349,6 +3872,10 @@ class TreeDisplay(TreeTabBase):
             reset()
 
         def error(message: str) -> None:
+            # A superseded (cancelled) search must not report its
+            # "Search canceled!" or touch the tree / spinner
+            if not is_current_search():
+                return
             try:
                 # Check if any files were found
                 self.main_form.display.repl_display_error(message)
@@ -3368,12 +3895,26 @@ class TreeDisplay(TreeTabBase):
                 error_item.setFont(font)
                 tree_model.appendRow(error_item)
                 reset()
-            except:
-                pass
+            except Exception:
+                # The error display itself failed (e.g. the tab is gone);
+                # nothing more to show, but leave a trace.
+                traceback.print_exc()
 
         if self.worker_thread is not None:
             self.worker_thread.stop()  # type: ignore[attr-defined]
             self.worker_thread.wait()
+            # Detach the previous search's handlers; a signal that was already
+            # queued is filtered out by 'is_current_search' instead. The
+            # previous worker may be one of this tab's other ProcessThread
+            # types, which have no 'error' signal, hence 'getattr'.
+            for signal_name in ("finished", "error"):
+                old_signal: Any = getattr(self.worker_thread, signal_name, None)
+                if old_signal is None:
+                    continue
+                try:
+                    old_signal.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
         self._parent._set_wait_animation(self._parent.indexOf(self), True)  # type: ignore[attr-defined]
         self.worker_thread = ProcessThread()
         self.worker_thread.setTerminationEnabled(True)
@@ -3406,7 +3947,6 @@ class TreeDisplay(TreeTabBase):
 
 if data.platform == "Windows":
     import win32api
-    import win32con
 
 
 class TreeDisplayBase(TreeTabBase):
@@ -3434,26 +3974,33 @@ class TreeDisplayBase(TreeTabBase):
                 model = self.model()
                 if model:
                     root = model.invisibleRootItem()  # type: ignore[attr-defined]
-                    for item in self.iterate_items(root):
-                        if item == None:
+                    # Snapshot first, then clear deepest items first: removing
+                    # rows frees their items, which would break a lazy walk
+                    # (and a parent has to outlive its children's clean-up).
+                    # The old loops removed rows by ascending index, so every
+                    # other row survived, and the second loop called
+                    # 'removeRow(column)' instead of removing columns.
+                    for item in reversed(list(self.iterate_items(root))):
+                        if item is None:
                             continue
-                        item.setData(None)
-                        for row in range(item.rowCount()):
-                            item.removeRow(row)
-                        for col in range(item.columnCount()):
-                            item.removeRow(col)
-            except:
+                        try:
+                            item.setData(None)
+                            item.removeRows(0, item.rowCount())
+                        except RuntimeError:
+                            # Already freed together with its parent
+                            continue
+            except Exception:
                 pass
             # Clean up the tree model
             try:
                 self._clean_model()
-            except:
+            except Exception:
                 pass
             # Disconnect signals
             try:
                 self.tree.doubleClicked.disconnect()
                 self.tree.expanded.disconnect()
-            except:
+            except Exception:
                 pass
             self._parent = None  # type: ignore[assignment]
             self.main_form = None
@@ -3647,6 +4194,239 @@ class TreeDisplayBase(TreeTabBase):
 # How many locations the explorer's back and forward stacks remember.
 NAV_HISTORY_LIMIT: int = 100
 
+# How long display_directory waits for its background scan before it lets the
+# listing land later instead. A local directory answers well within it, so
+# the call stays synchronous; a slow network share or an offline drive (whose
+# scandir can block for a minute) no longer freezes the window.
+LISTING_SYNC_WAIT_S: float = 0.25
+
+
+class DirectoryEntry(NamedTuple):
+    """One row of a listing, read off the GUI thread: plain data only."""
+
+    name: str
+    path: str
+    is_dir: bool
+    hidden: bool
+    # The language key for the row's icon ('/' for a directory,
+    # 'executable' for an executable without a language).
+    file_type: str
+    # (st_mtime_ns, st_size) of a file whose row shows the shell's own icon
+    # (Windows, `components.osicons.OS_ICON_SUFFIXES`); None for every other
+    # row. It versions the shared icon cache without a stat on the GUI thread.
+    os_icon: tuple[int, int] | None = None
+
+
+# The file type key of an executable, mapped to `functions.get_executable_icon`.
+EXECUTABLE_FILE_TYPE: str = "executable"
+# Any execute permission bit.
+_EXECUTE_BITS: int = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+# Outside Windows, the extensions an executable may have: a program is
+# normally named without one. The execute bit alone is no proof, since an
+# NTFS or FAT mount marks every file executable, pictures and notes included.
+EXECUTABLE_SUFFIXES: frozenset[str] = frozenset(
+    {"", ".appimage", ".run", ".bin", ".out", ".elf"}
+)
+
+
+def _entry_stat(entry: "os.DirEntry[str]") -> os.stat_result | None:
+    """The unfollowed stat of a scandir entry, or None if it cannot be read.
+
+    On Windows it comes with the directory listing and needs no system call.
+    """
+    try:
+        return entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+
+
+def _entry_hidden(
+    entry: "os.DirEntry[str]", info: os.stat_result | None = None
+) -> bool:
+    """Whether a scandir entry is hidden, from data scandir already read.
+
+    On Windows the HIDDEN/SYSTEM attributes come with the directory listing
+    (`st_file_attributes` of the unfollowed stat, which needs no extra system
+    call), replacing a `GetFileAttributes` call per row. *info* is that stat
+    when the caller already has it.
+    """
+    if data.platform == "Windows":
+        if info is None:
+            info = _entry_stat(entry)
+            if info is None:
+                return False
+        attributes: int = getattr(info, "st_file_attributes", 0)
+        return bool(
+            attributes & (stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM)
+        )
+    return entry.name.startswith(".")
+
+
+def _is_executable_entry(entry: "os.DirEntry[str]") -> bool:
+    """Whether a (non-Windows) scandir entry is a regular file someone may run.
+
+    It needs an execute bit and a name an executable has (see
+    `EXECUTABLE_SUFFIXES`). The stat follows a symlink, as the explorer opens
+    its target. Costs a system call, so it is asked only of files that have
+    no language type.
+    """
+    if components.osicons.suffix(entry.name) not in EXECUTABLE_SUFFIXES:
+        return False
+    try:
+        info: os.stat_result = entry.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and bool(info.st_mode & _EXECUTE_BITS)
+
+
+def _read_directory(directory: str) -> list[DirectoryEntry]:
+    """The entries of *directory*, read in one `scandir` pass. Raises OSError.
+
+    Touches no Qt object, so it runs on a worker thread. The directory flag
+    and (on Windows) the hidden attributes come with the listing itself; a
+    row costs no system call of its own except for a symlink, whose target
+    has to be checked (a symlink or junction is followed, as `isdir` did),
+    and, outside Windows, for a file without a language type, whose execute
+    bits decide whether it gets the executable icon.
+    """
+    with os.scandir(directory) as scan:
+        found: list[os.DirEntry[str]] = list(scan)
+    base: str = functions.unixify_path_keep_symlink(directory).rstrip("/")
+    windows: bool = data.platform == "Windows"
+    entries: list[DirectoryEntry] = []
+    for entry in found:
+        try:
+            is_directory: bool = entry.is_dir()
+        except OSError:
+            is_directory = False
+        full_path: str = base + "/" + entry.name
+        info: os.stat_result | None = _entry_stat(entry) if windows else None
+        os_icon: tuple[int, int] | None = None
+        file_type: str
+        if is_directory:
+            file_type = "/"
+        else:
+            file_type = functions.get_file_type(full_path, check_content=False)
+            if windows:
+                if components.osicons.wants_os_icon(entry.name):
+                    if info is not None:
+                        os_icon = (info.st_mtime_ns, info.st_size)
+                    if components.osicons.is_pe_icon_file(entry.name):
+                        file_type = EXECUTABLE_FILE_TYPE
+            elif file_type == "text" and _is_executable_entry(entry):
+                file_type = EXECUTABLE_FILE_TYPE
+        entries.append(
+            DirectoryEntry(
+                entry.name,
+                full_path,
+                is_directory,
+                _entry_hidden(entry, info),
+                file_type,
+                os_icon,
+            )
+        )
+    return entries
+
+
+def _directory_vanished(path: str) -> bool:
+    """Whether *path* is known to be no directory any more (deleted, renamed).
+
+    Only "not found" and "not a directory" count. Any other error (a network
+    share that is offline, a drive that is not ready, access denied) is no
+    proof that the directory is gone, and the explorer must not walk away
+    from a folder because of a short outage. Stats the path, so it belongs on
+    a worker thread unless the path is known to be reachable.
+    """
+    try:
+        return not stat.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _nearest_existing_ancestor(path: str) -> str | None:
+    """The closest parent of *path* that has not vanished, unixified.
+
+    Walks up one level at a time ('C:/a/b/c' -> 'C:/a/b' -> 'C:/a' -> 'C:/'),
+    so a whole deleted subtree is skipped in one go. None when even the root
+    is gone (a removed drive). Stats each level, see '_directory_vanished'.
+    """
+    current: str = os.path.normpath(path)
+    while True:
+        parent: str = os.path.dirname(current)
+        if not parent or parent == current:
+            return None
+        current = parent
+        if not _directory_vanished(current):
+            # Keep a symlink/junction on the way as the link path, the way
+            # the explorer's own row paths do (no realpath).
+            return functions.unixify_path_keep_symlink(current)
+
+
+class _DirectoryScan:
+    """One background read of a directory; *notify* runs when it is done.
+
+    *notify* is called on the worker thread (the explorer turns it into a
+    queued signal). `done` is set first, so a caller waiting on it with a
+    timeout sees the result as soon as it exists.
+    """
+
+    def __init__(
+        self, directory: str, notify: Callable[["_DirectoryScan"], None]
+    ) -> None:
+        self.directory: str = directory
+        self.entries: list[DirectoryEntry] | None = None
+        self.error: OSError | None = None
+        # The directory's st_mtime_ns taken just before it is read (None if
+        # it could not be stat'ed). The explorer only starts watching the
+        # directory when the listing lands, so an entry created, deleted or
+        # renamed while the read ran would never be reported by the watcher;
+        # comparing this with the mtime at landing time catches that gap
+        # (see TreeExplorer.__commit_listing). Written before 'done' is set,
+        # so a reader that saw 'done' sees it.
+        self.started_mtime_ns: int | None = None
+        self.done: threading.Event = threading.Event()
+        self._notify: Callable[["_DirectoryScan"], None] = notify
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            try:
+                self.started_mtime_ns = os.stat(self.directory).st_mtime_ns
+            except OSError:
+                self.started_mtime_ns = None
+            self.entries = _read_directory(self.directory)
+        except OSError as error:
+            self.error = error
+        except Exception as error:  # a listing must never kill the thread
+            self.error = OSError(str(error))
+        finally:
+            self.done.set()
+            self._notify(self)
+
+
+class _ListingRequest(NamedTuple):
+    """A display_directory call, kept while its scan is still running."""
+
+    directory: str
+    disk: bool
+    scroll_restore: bool
+    # Back/Forward were moving through the stacks when it was asked for.
+    traversing: bool
+    # Called with the final result once the listing landed (or failed).
+    then: Callable[[bool], None] | None
+    scan: _DirectoryScan
+
+
+# Watcher reloads: the first change after a quiet spell is shown after the
+# short debounce, but a directory that keeps changing (a log written every
+# 100 ms, a build's output) is reloaded at most once per minimum interval.
+# The old timer restarted on every event, so a steady stream of changes could
+# also hold the reload off for as long as it lasted.
+WATCH_RELOAD_DEBOUNCE_MS: int = 100
+WATCH_RELOAD_MIN_INTERVAL_MS: int = 500
+
 
 # --- image preview in the tooltip -----------------------------------------
 # Hovering an image file shows a thumbnail under the usual metadata. The
@@ -3832,6 +4612,18 @@ class TreeExplorer(TreeDisplayBase):
     __tooltip_ready = qt.pyqtSignal(str, object)
     # A worker-thread image thumbnail is ready (path, file signature, preview).
     __preview_ready = qt.pyqtSignal(str, object, object)
+    # A worker read an executable's shell icon (path, file signature,
+    # list[QImage] | None).
+    __os_icon_ready = qt.pyqtSignal(str, object, object)
+    # A background directory scan finished (the _DirectoryScan).
+    __listing_scanned = qt.pyqtSignal(object)
+    # A worker-thread poll fingerprint is ready (directory, fingerprint). The
+    # fingerprint is a 64-bit hash: an `int` signal argument is a 32-bit C++
+    # int and would truncate it, so it travels as a Python object.
+    __vcs_poll_result = qt.pyqtSignal(str, object)
+    # A worker checked whether the shown directory still exists:
+    # (directory, (vanished: bool, nearest existing ancestor: str | None)).
+    __shown_directory_checked = qt.pyqtSignal(str, object)
     # Instance variables (set in __init__)
     __tooltip_cache: dict[str, str]
     __tooltip_inflight: set[str]
@@ -3839,6 +4631,10 @@ class TreeExplorer(TreeDisplayBase):
     __tooltip_current: tuple[str, qt.QPoint] | None
     __preview_cache: dict[str, tuple[tuple[int, int], ImagePreview | None]]
     __preview_inflight: set[str]
+    # Rows of the shown listing that show a shell icon: path -> signature.
+    __os_icon_rows: dict[str, tuple[int, int]]
+    # Cache keys of the shell icons being read.
+    __os_icon_inflight: set[str]
 
     # Attributes
     current_viewed_directory: str | None = None
@@ -3867,8 +4663,20 @@ class TreeExplorer(TreeDisplayBase):
     cut_items: list[types.SimpleNamespace] | None = None
     copy_items: list[types.SimpleNamespace] | None = None
     open_in_explorer_text: str = "Open in explorer"
-    _refresh_in_progress: bool = False
     __last_changed_path: str | None = None
+    # A listing rebuild asked for from inside itemChanged, run once the event
+    # loop is back (see __refresh_later).
+    __refresh_queued: bool = False
+    # A watcher reload that arrived while an editor was open; it runs when
+    # the editor closes (see __directory_process).
+    __reload_after_edit: bool = False
+    # When the last watcher reload ran (time.monotonic), for the rate limit.
+    __last_watch_reload: float = 0.0
+    # A slow listing finished while an inline editor was open.
+    __landing_after_edit: bool = False
+    # Icons per (file type, hidden): building one per row, and fading a fresh
+    # 256 px pixmap for every hidden row, dominated a large listing.
+    __row_icons: dict[tuple[str, bool], qt.QIcon]
     # Instance variables (set in __init__)
     project_icon: qt.QIcon
     file_icon: qt.QIcon
@@ -3887,6 +4695,7 @@ class TreeExplorer(TreeDisplayBase):
     nav_back_button: qt.QPushButton
     nav_forward_button: qt.QPushButton
     nav_up_button: qt.QPushButton
+    nav_home_button: qt.QPushButton
     __nav_back: list[NavLocation]
     __nav_forward: list[NavLocation]
     __nav_current: NavLocation | None
@@ -3894,7 +4703,11 @@ class TreeExplorer(TreeDisplayBase):
     __vcs_repo: components.vcsstatus.RepoInfo | None
     __vcs_key: str | None
     __vcs_snapshot: components.vcsstatus.StatusSnapshot | None
-    __vcs_fingerprint: int
+    # The poll baseline from the last answer; None until one arrives.
+    __vcs_fingerprint: int | None
+    __vcs_poll_pending: bool
+    # A shown-directory existence check is running on the hover pool.
+    __vanish_check_pending: bool
     # Shared background-operation state. The workers are deliberately not
     # QThreads: the coordinator's queued signals deliver results on the GUI
     # thread.
@@ -3938,9 +4751,19 @@ class TreeExplorer(TreeDisplayBase):
         # File watcher: to watch for displayed directory modifications
         self.__file_watcher = qt.QFileSystemWatcher(self)
         self.__file_watcher.directoryChanged.connect(self.__directory_changed)
+        # Let go of the watch while Ex.Co. renames an ancestor directory
+        # (see components/watchrelease.py).
+        components.watchrelease.register(self)
+        self.__paste_release: components.watchrelease.ReleaseToken = []
         self.directory_changed_timer = qt.QTimer(self)
-        self.directory_changed_timer.setInterval(50)
+        self.directory_changed_timer.setInterval(WATCH_RELOAD_DEBOUNCE_MS)
         self.directory_changed_timer.setSingleShot(True)
+        self.__row_icons = {}
+        # Directory reads run on worker threads (see display_directory).
+        self.__scans: dict[str, _DirectoryScan] = {}
+        self.__pending_listing: _ListingRequest | None = None
+        self.__prescanned: _DirectoryScan | None = None
+        self.__listing_scanned.connect(self.__on_listing_scanned)
         self.directory_changed_timer.timeout.connect(self.__directory_process)
         # Tooltips resolve lazily on first hover: the stat is cheap, the
         # recursive directory size runs on a worker thread. The caches are
@@ -3955,6 +4778,11 @@ class TreeExplorer(TreeDisplayBase):
         self.__preview_cache = {}
         self.__preview_inflight = set()
         self.__preview_ready.connect(self.on_preview_ready)
+        # Shell icons of executables: read on a worker thread for the rows
+        # being painted, kept in the cache every explorer shares.
+        self.__os_icon_rows = {}
+        self.__os_icon_inflight = set()
+        self.__os_icon_ready.connect(self.on_os_icon_ready)
         # Background pastes report through the shared coordinator, so the
         # single-paste guard survives a tab being closed mid-copy.
         self.__paste_worker = None
@@ -3978,7 +4806,9 @@ class TreeExplorer(TreeDisplayBase):
         self.__vcs_repo = None
         self.__vcs_key = None
         self.__vcs_snapshot = None
-        self.__vcs_fingerprint = 0
+        self.__vcs_fingerprint = None
+        self.__vcs_poll_pending = False
+        self.__vcs_poll_result.connect(self.__on_vcs_poll_result)
         vcs_provider = components.vcsstatus.provider()
         vcs_provider.status_ready.connect(self.__on_vcs_status)
         vcs_provider.metadata_changed.connect(self.__on_vcs_metadata)
@@ -3989,20 +4819,27 @@ class TreeExplorer(TreeDisplayBase):
         self.__vcs_poll_timer = qt.QTimer(self)
         self.__vcs_poll_timer.setInterval(components.vcsstatus.POLL_INTERVAL_MS)
         self.__vcs_poll_timer.timeout.connect(self.__vcs_poll)
+        # The same tick checks that the shown directory still exists. A
+        # deleted folder is reported by the directory watcher, but a renamed
+        # or moved one (also a recycle-bin delete) is not -- on Windows the
+        # watcher stays silent and keeps watching the old path.
+        self.__vanish_check_pending = False
+        self.__shown_directory_checked.connect(self.__on_shown_directory_checked)
+        self.__vcs_poll_timer.timeout.connect(self.__poll_shown_directory)
         self.__vcs_poll_timer.start()
         # Navigation history: where the view has been, and where Back/Forward go
         self.__nav_back = []
         self.__nav_forward = []
         self.__nav_current = None
         self.__nav_traversing = False
-        # Create footer toolbar with action buttons (like session editor)
+        # Create the top footer toolbar with action buttons
         self._create_footer_toolbar()
         self.__update_nav_buttons()
         # The filter is an on-demand tool: start with the bar hidden.
         self.set_filter_bar_visible(False)
 
     def _create_footer_toolbar(self) -> None:
-        """Create the footer toolbar with action buttons (like session editor)."""
+        """Create the top footer toolbar with action buttons."""
         # The footer is one container (one border-bottom) holding two rows: the
         # 28 px row of buttons, and the repository line below it when there is one.
         self.footer = qt.QWidget(self)
@@ -4094,7 +4931,7 @@ class TreeExplorer(TreeDisplayBase):
         # fixed-size and fill the 24 px row exactly, so there is nothing to
         # align vertically anyway.
 
-        # Navigation: back, forward, up
+        # Navigation: back, forward, up, home
         self.nav_back_button = self._add_footer_button(
             functions.create_icon("tango_icons/go-previous.png"),
             "Back (Alt+Left)",
@@ -4109,6 +4946,11 @@ class TreeExplorer(TreeDisplayBase):
             functions.create_icon("tango_icons/go-up.png"),
             "Up (Alt+Up)",
             self.navigate_up,
+        )
+        self.nav_home_button = self._add_footer_button(
+            functions.create_icon("tango_icons/go-home.png"),
+            "Home (Alt+Home)",
+            self.navigate_home,
         )
         # Separator
         self._make_vline()
@@ -4241,7 +5083,7 @@ class TreeExplorer(TreeDisplayBase):
                     if data.platform == "Windows":
                         os.startfile(directory)
                     else:
-                        subprocess.call(["xdg-open", directory])
+                        subprocess.Popen(["xdg-open", directory])
                 except Exception:
                     self.main_form.display.repl_display_error(traceback.format_exc())
 
@@ -4402,13 +5244,6 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
 }}
 """
         )
-        # A QSS rule cannot colour the anchors of a rich-text label: that is
-        # the palette's Link role.
-        link_palette: qt.QPalette = self.vcs_label.palette()
-        link_palette.setColor(
-            qt.QPalette.ColorRole.Link, qt.QColor(theme["indication"]["activeborder"])
-        )
-        self.vcs_label.setPalette(link_palette)
         # An explicit font, because re-parenting a widget under a stylesheet
         # drops the one it inherited: moved between the rows (`__place_vcs_label`)
         # the label came out as the application default, 9 pt Sans Serif, next to
@@ -4416,6 +5251,11 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         # keeps `__vcs_label_width` independent of where the label is. This runs
         # on every style update, so a font change is followed.
         self.vcs_label.setFont(self.font())
+        # A QLabel paints rich-text anchors with the application palette, not
+        # the widget's, so the themed colour is embedded in the anchor markup
+        # by __vcs_update_label. Refresh it now after a theme change.
+        if self.__vcs_snapshot is not None:
+            self.__vcs_update_label()
 
     def update_styles(self) -> None:
         """Re-apply the theme to the tree and the footer bar."""
@@ -4490,17 +5330,132 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
 
     @qt.pyqtSlot(str)
     def __directory_changed(self, path: str) -> None:
-        if self._refresh_in_progress or self.__paste_active or self.__delete_active:
+        if self.__paste_active or self.__delete_active:
             # A background paste or delete changes the watched directory many
             # times. Rebuilding the model on each event would fight the worker;
             # its finish slot refreshes the view exactly once instead.
             return
         self.__last_changed_path = path
-        self.directory_changed_timer.start(100)
+        self.__schedule_watch_reload()
+
+    def __schedule_watch_reload(self) -> None:
+        """Arrange one reload for the changes seen so far.
+
+        A pending reload already covers a new event, so the timer is never
+        restarted (restarting it let a steady stream of events postpone the
+        reload indefinitely). The delay is the debounce, stretched so that
+        reloads are at least WATCH_RELOAD_MIN_INTERVAL_MS apart.
+        """
+        if self.directory_changed_timer.isActive():
+            return
+        since_last_ms: float = (time.monotonic() - self.__last_watch_reload) * 1000
+        delay: int = max(
+            WATCH_RELOAD_DEBOUNCE_MS,
+            int(WATCH_RELOAD_MIN_INTERVAL_MS - since_last_ms),
+        )
+        self.directory_changed_timer.start(delay)
 
     def __directory_process(self) -> None:
-        if self.__last_changed_path is not None:
-            self.display_directory(self.__last_changed_path, scroll_restore=True)
+        path: str | None = self.__last_changed_path
+        shown_directory: str | None = self.current_viewed_directory
+        if path is None or shown_directory is None:
+            return
+        if self.__path_key(path) != self.__path_key(shown_directory) or (
+            self.__nav_current is not None and self.__nav_current.path is None
+        ):
+            # The view has moved on (or shows the drive list) since the change
+            # was seen: reloading would take it back to where it was.
+            self.__last_changed_path = None
+            return
+        if self.__pending_listing is not None:
+            # A listing is on its way and will show the directory as it is
+            # then; a reload now would replace (and lose) a slow navigation.
+            return
+        if self.__editing_in_progress():
+            # Rebuilding the model now would destroy the row being typed into
+            # and the half-typed name with it. Reload once the editor closes.
+            self.__reload_after_edit = True
+            return
+        if _directory_vanished(path):
+            # The shown directory itself was deleted (Qt reports that, then
+            # drops the watch). Reloading it only reported "Cannot open
+            # directory" and kept the stale listing; move to the nearest
+            # parent that still exists instead. Stat'ing on the GUI thread is
+            # fine here: the watcher just delivered an event for this path.
+            self.__leave_vanished_directory(path, _nearest_existing_ancestor(path))
+            return
+        self.__last_watch_reload = time.monotonic()
+        selected, current = self.__selection_paths()
+
+        def landed(shown: bool) -> None:
+            if shown:
+                self.__restore_selection(selected, current)
+
+        self.display_directory(path, scroll_restore=True, then=landed)
+
+    def __selection_paths(self) -> tuple[list[str], str | None]:
+        """The paths of the selected rows and of the current row."""
+        model: qt.QAbstractItemModel | None = self.model()
+        if not isinstance(model, qt.QStandardItemModel):
+            return [], None
+        selected: list[str] = []
+        for index in self.selectedIndexes():
+            if index.column() != 0:
+                continue
+            path: Any = getattr(
+                getattr(model.itemFromIndex(index), "attributes", None), "path", None
+            )
+            if isinstance(path, str):
+                selected.append(path)
+        current_item: qt.QStandardItem | None = model.itemFromIndex(self.currentIndex())
+        current: Any = getattr(getattr(current_item, "attributes", None), "path", None)
+        return selected, current if isinstance(current, str) else None
+
+    def __restore_selection(self, selected: list[str], current: str | None) -> None:
+        """Select the rows of *selected* again after a rebuild, by path.
+
+        The watcher reload rebuilds every row, which used to drop the
+        selection each time anything in the directory changed. Rows whose
+        path is gone are simply not selected.
+        """
+        model: qt.QAbstractItemModel | None = self.model()
+        selection_model: qt.QItemSelectionModel | None = self.selectionModel()
+        if not isinstance(model, qt.QStandardItemModel) or selection_model is None:
+            return
+        if not selected and current is None:
+            return
+        root: qt.QStandardItem | None = model.invisibleRootItem()
+        if root is None:
+            return
+        rows: dict[str, qt.QStandardItem] = {}
+        for item in self.iterate_items(root):
+            path: Any = getattr(getattr(item, "attributes", None), "path", None)
+            if isinstance(path, str):
+                rows.setdefault(self.__path_key(path), item)
+        if current is not None and self.__path_key(current) in rows:
+            selection_model.setCurrentIndex(
+                rows[self.__path_key(current)].index(),
+                qt.QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
+        # ClearAndSelect drops the rows selected before it, so only the first
+        # row may clear; the rest are added with Select.
+        flag: qt.QItemSelectionModel.SelectionFlag = (
+            qt.QItemSelectionModel.SelectionFlag.ClearAndSelect
+        )
+        for path in selected:
+            row: qt.QStandardItem | None = rows.get(self.__path_key(path))
+            if row is None:
+                continue
+            selection_model.select(
+                row.index(), flag | qt.QItemSelectionModel.SelectionFlag.Rows
+            )
+            flag = qt.QItemSelectionModel.SelectionFlag.Select
+
+    def __editing_in_progress(self) -> bool:
+        """Whether an inline editor (rename, new item, root path) is open."""
+        if self.editing_root_item is not None:
+            return True
+        return bool(self.tree.state() == qt.QAbstractItemView.State.EditingState)
 
     @qt.pyqtSlot(str, dict)
     def __keyrelease_slot(self, key: str, modifiers: dict[str, bool]) -> None:
@@ -4528,6 +5483,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 self.navigate_forward()
             elif key == "Key_Up":
                 self.navigate_up()
+            elif key == "Key_Home":
+                self.navigate_home()
 
     def __init_tree_model(self) -> qt.QStandardItemModel:
         self.horizontalScrollbarAction(1)
@@ -4551,20 +5508,6 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         return types.SimpleNamespace(
             itype=itype, path=path, hidden=hidden, disk=disk, hide_menu=hide_menu
         )
-
-    def __is_hidden_item(self, path: str) -> bool:
-        try:
-            if data.platform == "Windows":
-                attribute: int = win32api.GetFileAttributes(path)
-                hidden: bool = bool(
-                    attribute
-                    & (win32con.FILE_ATTRIBUTE_HIDDEN | win32con.FILE_ATTRIBUTE_SYSTEM)
-                )
-            else:
-                hidden = os.path.basename(path).startswith(".")
-            return hidden
-        except:
-            return False
 
     def start_editing_item(self, index: qt.QModelIndex) -> None:
         self._lock_key_release()
@@ -4616,6 +5559,16 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         if self.editing_root_item is not None:
             self.__reset_root_edit()
         self._unlock_key_release()
+        if self.__landing_after_edit:
+            # A slow listing finished while the editor was open; it lands
+            # after this closeEditor (and before any postponed reload).
+            self.__landing_after_edit = False
+            qt.QTimer.singleShot(0, self.__land_pending)
+        if self.__reload_after_edit:
+            # A change on disk arrived while the editor was open. The timer
+            # defers it past this closeEditor, as the watcher itself would.
+            self.__reload_after_edit = False
+            self.directory_changed_timer.start(100)
 
     """
     Root row editing
@@ -4888,47 +5841,61 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 item_text = "File"
             # Initialize the names
             old_name: str = item.attributes.path
-            new_name: str = os.path.join(
-                os.path.dirname(item.attributes.path), item.text()
-            )
+            entered: str = item.text()
+            problem: str | None = _invalid_item_name(entered)
+            if problem is not None:
+                item.setEditable(False)
+                self.main_form.display.repl_display_message(
+                    "Cannot rename {} to '{}': {}!".format(
+                        item_text.lower(), entered, problem
+                    ),
+                    message_type=constants.MessageType.ERROR,
+                )
+                self.__refresh_later()
+                return
+            new_name: str = os.path.join(os.path.dirname(item.attributes.path), entered)
             # Check if the names are different
             old_name = functions.unixify_path_keep_symlink(old_name)
             new_name = functions.unixify_path_keep_symlink(new_name)
             if old_name == new_name:
                 return
-            # Check if an item with the same name as the
-            # renamed item already exists
+            # Check if an item with the same name as the renamed item already
+            # exists. A case-only rename ('foo' -> 'Foo') on a case-insensitive
+            # filesystem finds the item itself, which is not a collision.
             item.setEditable(False)
-            if os.path.exists(new_name):
+            case_only: bool = os.path.normcase(old_name) == os.path.normcase(new_name)
+            if os.path.lexists(new_name) and not case_only:
                 self.main_form.display.repl_display_message(
-                    "{} '{}' already exits!".format(item_text, new_name),
+                    "{} '{}' already exists!".format(item_text, new_name),
                     message_type=constants.MessageType.ERROR,
                 )
-                self.display_directory(
-                    self.current_viewed_directory,  # type: ignore[arg-type]
-                    scroll_restore=False,
-                )
+                self.__refresh_later()
                 return
             # Rename the item
             try:
-                os.rename(old_name, new_name)
+                # Windows refuses to rename a directory while anything below it
+                # is watched (an open file's directory, another tab's listing,
+                # a repository's metadata): release those watches meanwhile.
+                with components.watchrelease.released(old_name):
+                    os.rename(old_name, new_name)
                 item.attributes.path = new_name
+                # Open tabs of the file, or of files inside the directory,
+                # follow it: renaming a directory gives the file watcher
+                # nothing to report for the files inside.
+                self.__relocate_open_tabs(old_name, new_name)
                 self.main_form.display.repl_display_success(
                     "Renamed {}:\n    '{}'\n  to:\n    '{}'!".format(
                         item_text.lower(), old_name, new_name
                     )
                 )
-            except:
+            except Exception:
                 self.main_form.display.repl_display_error(traceback.format_exc())
                 self.main_form.display.repl_display_error(
                     "Error while renaming {}: '{}'!".format(
                         item_text.lower(), item.attributes.path
                     )
                 )
-                self.display_directory(
-                    self.current_viewed_directory,  # type: ignore[arg-type]
-                    scroll_restore=False,
-                )
+                self.__refresh_later()
                 return
             # Finish editing and reset the view
             self.renamed_item = None
@@ -4937,7 +5904,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             item.attributes.itype == TreeExplorer.ItemType.NEW_DIRECTORY
             or item.attributes.itype == TreeExplorer.ItemType.NEW_FILE
         ):
-            path: str = os.path.join(item.attributes.path, item.text())
+            new_entry: str = item.text()
+            path: str = os.path.join(item.attributes.path, new_entry)
             item.attributes.path = functions.unixify_path_keep_symlink(path)
             if item.attributes.itype == TreeExplorer.ItemType.NEW_DIRECTORY:
                 item.attributes.itype = TreeExplorer.ItemType.DIRECTORY
@@ -4945,10 +5913,20 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             else:
                 item.attributes.itype = TreeExplorer.ItemType.FILE
                 item_text = "File"
-            if os.path.exists(item.attributes.path):
-                self._safely_remove_row(item)
+            invalid: str | None = _invalid_item_name(new_entry)
+            if invalid is not None:
+                self.__remove_row_later(item)
                 self.main_form.display.repl_display_message(
-                    "{} '{}' already exits!".format(item_text, item.attributes.path),
+                    "Cannot create {} '{}': {}!".format(
+                        item_text.lower(), new_entry, invalid
+                    ),
+                    message_type=constants.MessageType.ERROR,
+                )
+                return
+            if os.path.lexists(item.attributes.path):
+                self.__remove_row_later(item)
+                self.main_form.display.repl_display_message(
+                    "{} '{}' already exists!".format(item_text, item.attributes.path),
                     message_type=constants.MessageType.ERROR,
                 )
                 return
@@ -4962,8 +5940,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                     "Created {}: '{}'!".format(item_text.lower(), item.attributes.path),
                     message_type=constants.MessageType.SUCCESS,
                 )
-            except:
-                self._safely_remove_row(item)
+            except Exception:
+                self.__remove_row_later(item)
                 self.main_form.display.repl_display_message(
                     "Error while creating {}: '{}'!".format(
                         item_text.lower(), item.attributes.path
@@ -4975,11 +5953,146 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             item.setEditable(False)
             self.added_item = None
 
+    def __refresh_later(self) -> None:
+        """Rebuild the listing once the event loop is back.
+
+        Called from `__item_changed`, which runs inside Qt's
+        `QStandardItem.setData()`: rebuilding the model there frees the very
+        item Qt is still writing into -- the non-deterministic access
+        violation AGENTS.md describes. Requests coalesce into one rebuild.
+        """
+        if self.__refresh_queued:
+            return
+        self.__refresh_queued = True
+        qt.QTimer.singleShot(0, self.__apply_queued_refresh)
+
+    def __apply_queued_refresh(self) -> None:
+        self.__refresh_queued = False
+        if self.current_viewed_directory is None:
+            return
+        self.display_directory(self.current_viewed_directory, scroll_restore=False)
+
+    def __remove_row_later(self, item: qt.QStandardItem) -> None:
+        """Drop *item*'s row once `itemChanged` has unwound (see above).
+
+        The pending new item is released at once, so it can never be left
+        pointing at a row that is about to go. A rebuild in between already
+        removed the row with its model, which is fine.
+        """
+        if self.added_item is item:
+            self.added_item = None
+
+        def remove(row_item: qt.QStandardItem = item) -> None:
+            try:
+                self._safely_remove_row(row_item)
+            except RuntimeError:
+                pass  # the listing was rebuilt in the meantime
+
+        qt.QTimer.singleShot(0, remove)
+
     def refresh(self) -> bool:
+        directory: str | None = self.current_viewed_directory
+        if (
+            directory is not None
+            and self.__shows_directory()
+            and _directory_vanished(directory)
+        ):
+            # Refresh (or a paste/delete finishing) on a folder that is gone:
+            # go to the nearest parent that exists, as the watcher does.
+            return self.__leave_vanished_directory(
+                directory, _nearest_existing_ancestor(directory)
+            )
         return self.display_directory(
-            self.current_viewed_directory,  # type: ignore[arg-type]
+            directory,  # type: ignore[arg-type]
             scroll_restore=False,
         )
+
+    def __shows_directory(self) -> bool:
+        """Whether the view lists a directory (not the drive list)."""
+        if self.current_viewed_directory is None:
+            return False
+        return not (self.__nav_current is not None and self.__nav_current.path is None)
+
+    def __leave_vanished_directory(self, directory: str, ancestor: str | None) -> bool:
+        """The shown *directory* is gone: show its nearest existing parent.
+
+        *ancestor* comes from '_nearest_existing_ancestor' (None: even the
+        root is gone, e.g. a removed drive, which falls back to the drive list
+        on Windows). Pending watcher reloads of the vanished directory are
+        dropped. Returns whether a directory listing was shown.
+        """
+        self.directory_changed_timer.stop()
+        self.__last_changed_path = None
+        self.__reload_after_edit = False
+        display: Any = self.main_form.display
+        if ancestor is None:
+            display.repl_display_message(
+                "Directory '{}' no longer exists.".format(directory),
+                message_type=constants.MessageType.WARNING,
+            )
+            if data.platform == "Windows":
+                self.display_windows_disks()
+            return False
+        display.repl_display_message(
+            "Directory '{}' no longer exists, showing '{}' instead.".format(
+                directory, ancestor
+            ),
+            message_type=constants.MessageType.WARNING,
+        )
+        display.write_to_statusbar("Directory no longer exists, moved up.", 3000)
+        return self.display_directory(ancestor)
+
+    def __poll_shown_directory(self) -> None:
+        """Timer tick: check on a worker that the shown directory still exists.
+
+        Catches what the directory watcher does not report: the folder being
+        renamed or moved away (a recycle-bin delete is such a move). Only a
+        visible explorer checks, one check at a time, and never while a
+        listing, a paste or a delete is under way.
+        """
+        directory: str | None = self.current_viewed_directory
+        if directory is None or not self.__shows_directory() or not self.isVisible():
+            return
+        if self.__vanish_check_pending or self.__pending_listing is not None:
+            return
+        if self.__paste_active or self.__delete_active:
+            return
+        self.__vanish_check_pending = True
+        _HOVER.submit(
+            functools.partial(self.__compute_shown_directory_check, directory),
+            on_drop=self.__vanish_check_dropped,
+        )
+
+    def __compute_shown_directory_check(self, directory: str) -> None:
+        """Worker thread: does *directory* still exist, and if not, where to go."""
+        vanished: bool = _directory_vanished(directory)
+        ancestor: str | None = (
+            _nearest_existing_ancestor(directory) if vanished else None
+        )
+        try:
+            self.__shown_directory_checked.emit(directory, (vanished, ancestor))
+        except RuntimeError:
+            pass  # the explorer was destroyed during the check
+
+    def __vanish_check_dropped(self) -> None:
+        self.__vanish_check_pending = False
+
+    @qt.pyqtSlot(str, object)
+    def __on_shown_directory_checked(self, directory: str, result: object) -> None:
+        self.__vanish_check_pending = False
+        vanished, ancestor = cast(tuple[bool, "str | None"], result)
+        if not vanished:
+            return
+        current: str | None = self.current_viewed_directory
+        if (
+            current is None
+            or not self.__shows_directory()
+            or self.__path_key(current) != self.__path_key(directory)
+        ):
+            return  # the view moved on while the check ran
+        if self.__pending_listing is not None or self.__editing_in_progress():
+            return  # the next tick tries again
+        self.__leave_vanished_directory(directory, ancestor)
 
     def __item_right_click(self, model_index: qt.QModelIndex) -> None:
         item: qt.QStandardItem | None = self.model().itemFromIndex(model_index)  # type: ignore[union-attr]
@@ -5038,8 +6151,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                     if data.platform == "Windows":
                         os.startfile(item.attributes.path)  # type: ignore[attr-defined]
                     else:
-                        subprocess.call(["xdg-open", item.attributes.path])  # type: ignore[attr-defined]
-                except:
+                        subprocess.Popen(["xdg-open", item.attributes.path])  # type: ignore[attr-defined]
+                except Exception:
                     self.main_form.display.repl_display_error(traceback.format_exc())
 
             # Open with system
@@ -5079,7 +6192,7 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                         "Open with Markdown Viewer", self.tree_menu
                     )
                     action_open_markdown.triggered.connect(open_markdown)
-                    icon = functions.create_icon("tango_icons/markdown.png")
+                    icon = functions.create_icon("language_icons/markdown-original.svg")
                     action_open_markdown.setIcon(icon)
                     self.tree_menu.addAction(action_open_markdown)
 
@@ -5091,7 +6204,7 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 if item.attributes.itype == TreeExplorer.ItemType.FILE:  # type: ignore[attr-defined]
                     try:
                         result = functions.open_item_in_explorer(path)
-                    except:
+                    except Exception:
                         result = False
                     if result == False:
                         self.main_form.display.repl_display_error(
@@ -5102,8 +6215,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                         if data.platform == "Windows":
                             os.startfile(path)
                         else:
-                            subprocess.call(["xdg-open", path])
-                    except:
+                            subprocess.Popen(["xdg-open", path])
+                    except Exception:
                         self.main_form.display.repl_display_error(
                             traceback.format_exc()
                         )
@@ -5553,16 +6666,28 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         self.paste_progress_bar.setRange(0, 1)
         self.paste_progress_bar.setValue(0)
 
-    @qt.pyqtSlot(int, int, str, object)
+    def _set_progress_bytes(self, done: int, total: int) -> None:
+        """Show *done* of *total* bytes on the shared bar.
+
+        `QProgressBar` ranges are 32-bit too, so a total beyond that is shown
+        in thousandths instead; anything smaller keeps its exact byte range.
+        """
+        maximum: int = max(int(total), 1)
+        value: int = int(done)
+        if maximum > PROGRESS_BAR_INT_LIMIT:
+            value = value * PROGRESS_BAR_SCALED_STEPS // maximum
+            maximum = PROGRESS_BAR_SCALED_STEPS
+        self.paste_progress_bar.setRange(0, maximum)
+        self.paste_progress_bar.setValue(max(min(value, maximum), 0))
+
+    @qt.pyqtSlot(object, object, str, object)
     def on_paste_progress(
         self, done: int, total: int, name: str, owner: object
     ) -> None:
         """GUI slot: show the worker's byte progress and the current file."""
         if owner is not self.__paste_token:
             return
-        maximum: int = max(total, 1)
-        self.paste_progress_bar.setRange(0, maximum)
-        self.paste_progress_bar.setValue(min(done, maximum))
+        self._set_progress_bytes(done, total)
         self._set_progress_text("Pasting {}...".format(name) if name else "Pasting...")
 
     @qt.pyqtSlot(object)
@@ -5576,9 +6701,16 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         self.__paste_worker = None
         self.__paste_cancel_event = None
         try:
+            # Watch again what the cut released (where it still exists), then
+            # let the open tabs follow the files it moved (see PasteOutcome).
+            self.__restore_paste_release()
+            for moved_source, moved_destination in result.moved:
+                self.__relocate_open_tabs(moved_source, moved_destination)
             if result.error is not None:
                 self.main_form.display.repl_display_error(result.error)
-            else:
+            if result.error is None or result.failed:
+                # Failed items are counted in the summary; a paste that broke
+                # outside any item has only its traceback to report.
                 summary: str = "{} {} of {} item{}".format(
                     "Moved" if result.is_cut else "Pasted",
                     result.pasted,
@@ -5587,6 +6719,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 )
                 if result.skipped:
                     summary += ", skipped {}".format(result.skipped)
+                if result.failed:
+                    summary += ", failed {}".format(result.failed)
                 if result.cancelled:
                     summary += ", cancelled"
                 self.main_form.display.repl_display_message(summary + ".")
@@ -5615,25 +6749,47 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.__paste_destination = None
             self.__paste_token = None
 
+    def release_watches_under(self, path: str) -> list[str]:
+        """Stop watching the shown directory if it lies on or below *path*."""
+        return components.watchrelease.release_qt_watcher(self.__file_watcher, path)
+
+    def restore_watches(self, directories: list[str]) -> None:
+        components.watchrelease.restore_qt_watcher(self.__file_watcher, directories)
+
+    def __restore_paste_release(self) -> None:
+        """Re-watch what a cut released for its moves (see __paste_items)."""
+        token: components.watchrelease.ReleaseToken = self.__paste_release
+        self.__paste_release = []
+        components.watchrelease.restore(token)
+
+    def __relocate_open_tabs(self, old_path: str, new_path: str) -> None:
+        """Let open tabs follow a file or directory this explorer moved."""
+        tools: Any = getattr(self.main_form, "tools", None)
+        relocate: Any = getattr(tools, "relocate_open_paths", None)
+        if relocate is None:
+            return
+        try:
+            relocate(old_path, new_path)
+        except Exception:
+            traceback.print_exc()
+
     def __abort_paste(self) -> None:
         """Release the guard when preparation fails before the worker starts."""
-        with _PASTE.lock:
-            _PASTE.busy = False
+        self.__restore_paste_release()
+        _PASTE.release()
         self.__paste_active = False
         self.__paste_destination = None
         self.__paste_token = None
         self._reset_progress_row()
 
-    @qt.pyqtSlot(int, int, str, object)
+    @qt.pyqtSlot(object, object, str, object)
     def on_delete_progress(
         self, done: int, total: int, name: str, owner: object
     ) -> None:
         """GUI slot: show the delete worker's progress in the shared row."""
         if owner is not self.__delete_token:
             return
-        maximum: int = max(total, 1)
-        self.paste_progress_bar.setRange(0, maximum)
-        self.paste_progress_bar.setValue(min(done, maximum))
+        self._set_progress_bytes(done, total)
         self._set_progress_text(
             "{} {}...".format(self.__delete_verb, name)
             if name
@@ -5661,8 +6817,25 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             if result.cancelled:
                 summary += ", cancelled"
             self.main_form.display.repl_display_message(summary + ".")
+            # Open tabs of what was deleted keep their text but are marked
+            # modified, with one warning (Tools.flag_deleted_paths). Done here
+            # because the watches are dropped just below, possibly before the
+            # watcher's own DELETED events arrive.
+            tools: Any = getattr(self.main_form, "tools", None)
+            flag_deleted: Any = getattr(tools, "flag_deleted_paths", None)
+            if flag_deleted is not None:
+                try:
+                    flag_deleted(
+                        list(result.deleted_files)
+                        + self.__monitored_under(result.deleted_directories)
+                    )
+                except Exception:
+                    traceback.print_exc()
             for path in result.deleted_files:
-                self.main_form.tools.pathwatcher_remove(path)
+                # The file is gone for good: drop the watch for every tab
+                # still showing it, not just one owner's reference.
+                self.main_form.tools.pathwatcher_remove(path, force=True)
+            self.__unwatch_under(result.deleted_directories)
             if (
                 viewed is not None
                 and self.current_viewed_directory is not None
@@ -5675,10 +6848,36 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.__delete_token = None
             self.__delete_verb = "Deleting"
 
+    def __unwatch_under(self, directories: tuple[str, ...]) -> None:
+        """Stop watching the open files that lived under deleted *directories*.
+
+        Only the deleted files themselves used to be released, so an editor
+        open on a file inside a deleted folder kept a dangling watch.
+        """
+        for path in self.__monitored_under(directories):
+            self.main_form.tools.pathwatcher_remove(path, force=True)
+
+    def __monitored_under(self, directories: tuple[str, ...]) -> list[str]:
+        """The watched files that lie inside any of *directories*."""
+        if not directories:
+            return []
+        watcher: Any = getattr(self.main_form.tools, "path_watcher", None)
+        monitored: Any = getattr(watcher, "get_monitored_files", None)
+        if monitored is None:
+            return []
+        prefixes: list[str] = [
+            self.__path_key(directory).rstrip(os.sep) + os.sep
+            for directory in directories
+        ]
+        return [
+            path
+            for path in list(monitored())
+            if any(self.__path_key(path).startswith(prefix) for prefix in prefixes)
+        ]
+
     def __abort_delete(self) -> None:
         """Release the shared guard when delete preparation fails."""
-        with _PASTE.lock:
-            _PASTE.busy = False
+        _PASTE.release()
         self.__delete_active = False
         self.__delete_viewed_directory = None
         self.__delete_token = None
@@ -5751,6 +6950,28 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                     skipped_count += 1
                     continue
                 is_symlink: bool = os.path.islink(path)
+                if (
+                    not is_symlink
+                    and itype
+                    in (
+                        TreeExplorer.ItemType.DIRECTORY,
+                        TreeExplorer.ItemType.BASE_DIRECTORY,
+                    )
+                    and (
+                        functions.are_paths_same(path, destination_dir)
+                        or functions.is_parent_directory(
+                            base_path=path, tested_path=destination_dir
+                        )
+                    )
+                ):
+                    # copytree would walk into its own growing output until
+                    # the path got too long or the disk filled up.
+                    self.main_form.display.repl_display_warning(
+                        "Skipped '{}': a directory cannot be pasted into "
+                        "itself or one of its subdirectories!".format(base_name)
+                    )
+                    skipped_count += 1
+                    continue
                 destination: str | None
                 if os.path.lexists(new_path):
                     if force_overwrite:
@@ -5787,11 +7008,19 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.__paste_cancel_event = cancel_event
             token: object = object()
             self.__paste_token = token
+            # A cut moves its sources with a rename, which Windows refuses
+            # for a directory while anything below it is watched. Release
+            # those watches until the worker is done (on_paste_finished).
+            if is_cut:
+                self.__paste_release = components.watchrelease.release(
+                    [job.source for job in jobs]
+                )
             self.__paste_worker = _PasteWorker(
                 jobs, is_cut, skipped_count, len(items), cancel_event, token
             )
+            _PASTE.track(self.__paste_worker, cancel_event, "paste")
             self.__paste_worker.start()
-        except BaseException:
+        except Exception:
             self.__abort_paste()
             self.main_form.display.repl_display_error(traceback.format_exc())
             # The clipboard is kept on failure, so the paste can be retried.
@@ -5947,8 +7176,9 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             token: object = object()
             self.__delete_token = token
             self.__delete_worker = _DeleteWorker(jobs, cancel_event, token)
+            _PASTE.track(self.__delete_worker, cancel_event, "delete")
             self.__delete_worker.start()
-        except BaseException:
+        except Exception:
             self.__abort_delete()
             self.main_form.display.repl_display_error(traceback.format_exc())
 
@@ -5964,7 +7194,7 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 if item is None:
                     continue
                 self.open_item(item)
-        except:
+        except Exception:
             self.main_form.display.repl_display_error(traceback.format_exc())
 
     def __item_double_click(self, model_index: qt.QModelIndex) -> None:
@@ -6014,6 +7244,19 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         """
         if data.platform != "Windows":
             return
+        # The drive list supersedes a slow listing still on its way, and it
+        # no longer shows the folder it was opened from, so that folder's
+        # changes must not reload it over the drive list.
+        if self.__pending_listing is not None:
+            self.__pending_listing = None
+            self.__show_listing_wait(False)
+        self.directory_changed_timer.stop()
+        self.__last_changed_path = None
+        self.__reload_after_edit = False
+        watched: list[str] = self.__file_watcher.directories()
+        if watched:
+            self.__file_watcher.removePaths(watched)
+        self.__os_icon_rows = {}
         tree_model: qt.QStandardItemModel = self.__init_tree_model()
         base_item: qt.QStandardItem = self.create_standard_item(
             "Computer", bold=False, icon=self.computer
@@ -6041,39 +7284,73 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         self.__vcs_clear()
         self.__nav_record(NavLocation(None, True))
 
+    def __row_icon(self, file_type: str, hidden: bool) -> qt.QIcon:
+        """The icon of a row of *file_type* ('/' for a directory), cached.
+
+        A hidden row's icon is faded once per type instead of once per row.
+        """
+        key: tuple[str, bool] = (file_type, hidden)
+        icon: qt.QIcon | None = self.__row_icons.get(key)
+        if icon is None:
+            if file_type == "/":
+                icon = self.folder_icon
+            elif file_type == EXECUTABLE_FILE_TYPE:
+                icon = functions.get_executable_icon()
+            else:
+                icon = functions.get_language_file_icon(file_type)
+            if hidden:
+                icon = functions.change_icon_opacity(icon, 0.3)
+            self.__row_icons[key] = icon
+        return icon
+
     def create_directory_list(self, directory: str) -> list[qt.QStandardItem]:
+        """The rows of *directory*, folders first. Raises OSError if unreadable.
+
+        display_directory reads the directory on a worker thread first and
+        leaves the result in `__prescanned`, which is used when it is for this
+        directory; any other call reads it here. Either way the rows are built
+        on the GUI thread. This stays the one entry point of a listing, which
+        is what the tests patch to make a directory unreadable.
+        """
+        scan: _DirectoryScan | None = self.__prescanned
+        entries: list[DirectoryEntry]
+        if (
+            scan is not None
+            and scan.done.is_set()
+            and isinstance(directory, str)
+            and self.__path_key(scan.directory) == self.__path_key(directory)
+        ):
+            if scan.error is not None:
+                raise scan.error
+            entries = scan.entries or []
+        else:
+            entries = _read_directory(directory)
         dir_items: list[qt.QStandardItem] = []
         file_items: list[qt.QStandardItem] = []
-        dir_list: list[str] = os.listdir(directory)
-        for i in dir_list:
-            full_path: str = os.path.join(directory, i)
-            full_path = functions.unixify_path_keep_symlink(full_path)
-            hidden: bool = self.__is_hidden_item(full_path)
-            if os.path.isdir(full_path):
-                icon: qt.QIcon = self.folder_icon
-                if hidden:
-                    icon = functions.change_icon_opacity(icon, 0.3)
-                item: qt.QStandardItem = self.create_standard_item(
-                    i, bold=False, icon=icon
-                )
-                item.attributes = self.__create_item_attribute(  # type: ignore[attr-defined]
-                    TreeExplorer.ItemType.DIRECTORY, full_path, hidden
-                )
+        os_icon_rows: dict[str, tuple[int, int]] = {}
+        for entry in entries:
+            if entry.os_icon is not None and not entry.is_dir:
+                os_icon_rows[entry.path] = entry.os_icon
+            item: qt.QStandardItem = self.create_standard_item(
+                entry.name,
+                bold=False,
+                icon=self.__row_icon(entry.file_type, entry.hidden),
+            )
+            item.attributes = self.__create_item_attribute(  # type: ignore[attr-defined]
+                TreeExplorer.ItemType.DIRECTORY
+                if entry.is_dir
+                else TreeExplorer.ItemType.FILE,
+                entry.path,
+                entry.hidden,
+            )
+            if entry.is_dir:
                 dir_items.append(item)
             else:
-                icon = functions.create_language_document_icon_from_path(
-                    full_path, check_content=False
-                )
-                if hidden:
-                    icon = functions.change_icon_opacity(icon, 0.3)
-                item = self.create_standard_item(i, bold=False, icon=icon)
-                item.attributes = self.__create_item_attribute(  # type: ignore[attr-defined]
-                    TreeExplorer.ItemType.FILE, full_path, hidden
-                )
                 file_items.append(item)
         dir_items.sort(key=lambda s: _sort_key(s.text()))
         file_items.sort(key=lambda s: _sort_key(s.text()))
         item_list: list[qt.QStandardItem] = dir_items + file_items
+        self.__os_icon_rows = os_icon_rows
         return item_list
 
     """
@@ -6131,9 +7408,10 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.__preview_cache[path] = (signature, None)
             return
         self.__preview_inflight.add(path)
-        threading.Thread(
-            target=self.__compute_preview, args=(path, signature), daemon=True
-        ).start()
+        _HOVER.submit(
+            functools.partial(self.__compute_preview, path, signature),
+            on_drop=functools.partial(self.__preview_inflight.discard, path),
+        )
 
     def __compute_preview(self, path: str, signature: tuple[int, int]) -> None:
         """Worker thread: decode the thumbnail, then hand it to the GUI thread."""
@@ -6159,6 +7437,71 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             qt.QToolTip.showText(
                 self.__tooltip_current[1], self.__finish_tooltip(path, base), self.tree
             )
+
+    def _os_icon(self, item: qt.QStandardItem) -> qt.QIcon | None:
+        """The shell icon to paint for *item*, or None to keep its own icon.
+
+        Asked by the delegate for every row it paints, so only the rows on
+        screen are ever read. A row whose icon is not cached yet starts a read
+        on the `_ICONS` worker and keeps its placeholder (the executable icon,
+        or its language icon) until the result repaints the view; a file
+        that has no icon, or could not be read, keeps it for good. No stat
+        here: the file's signature came with the listing.
+        """
+        if not self.__os_icon_rows:
+            return None
+        attributes: Any = getattr(item, "attributes", None)
+        if attributes is None or attributes.itype != TreeExplorer.ItemType.FILE:
+            return None
+        path: Any = attributes.path
+        if not isinstance(path, str):
+            return None
+        signature: tuple[int, int] | None = self.__os_icon_rows.get(path)
+        if signature is None:
+            return None
+        known: bool
+        icon: qt.QIcon | None
+        known, icon = _OS_ICON_CACHE.lookup(path, signature)
+        if known:
+            if icon is not None and attributes.hidden:
+                return _OS_ICON_CACHE.faded(path, signature)
+            return icon
+        key: str = _OS_ICON_CACHE.key(path)
+        if key not in self.__os_icon_inflight:
+            self.__os_icon_inflight.add(key)
+            _ICONS.submit(
+                functools.partial(self.__compute_os_icon, path, signature),
+                on_drop=functools.partial(self.__os_icon_inflight.discard, key),
+            )
+        return None
+
+    def __compute_os_icon(self, path: str, signature: tuple[int, int]) -> None:
+        """Worker thread: read the shell icon, then hand it to the GUI thread."""
+        images: list[qt.QImage] | None = components.osicons.extract_shell_icon(path)
+        try:
+            self.__os_icon_ready.emit(path, signature, images)
+        except RuntimeError:
+            pass  # the explorer was destroyed while the icon was read
+
+    @qt.pyqtSlot(str, object, object)
+    def on_os_icon_ready(self, path: str, signature: object, images: object) -> None:
+        """Cache a read shell icon (or the failure) and repaint the rows.
+
+        The `QIcon` is built here: a `QPixmap` belongs to the GUI thread.
+        """
+        self.__os_icon_inflight.discard(_OS_ICON_CACHE.key(path))
+        icon: qt.QIcon | None = None
+        if isinstance(images, list) and images:
+            icon = qt.QIcon()
+            for image in images:
+                icon.addPixmap(qt.QPixmap.fromImage(image))
+            if icon.isNull():
+                icon = None
+        _OS_ICON_CACHE.store(path, cast(tuple[int, int], signature), icon)
+        if icon is not None and path in self.__os_icon_rows:
+            viewport: qt.QWidget | None = self.tree.viewport()
+            if viewport is not None:
+                viewport.update()
 
     def __with_vcs_line(self, path: str, text: str) -> str:
         """*text* with a 'VCS: <state>' line when *path* has a state.
@@ -6219,12 +7562,10 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.__tooltip_cache[item_path] = text
             if item_path not in self.__tooltip_inflight:
                 self.__tooltip_inflight.add(item_path)
-                thread: threading.Thread = threading.Thread(
-                    target=self.__compute_size_tooltip,
-                    args=(item_path,),
-                    daemon=True,
+                _HOVER.submit(
+                    functools.partial(self.__compute_size_tooltip, item_path),
+                    on_drop=functools.partial(self.__tooltip_dropped, item_path),
                 )
-                thread.start()
         self.__tooltip_current = (item_path, pos)
         return text
 
@@ -6239,7 +7580,16 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             size_text = _format_size(total)
             if truncated:
                 size_text = "> " + size_text
-        self.__tooltip_ready.emit(path, _tooltip_text(path, size_text))
+        try:
+            self.__tooltip_ready.emit(path, _tooltip_text(path, size_text))
+        except RuntimeError:
+            pass  # the explorer was destroyed while the tree was walked
+
+    def __tooltip_dropped(self, path: str) -> None:
+        """The pool dropped this size request: let a later hover ask again."""
+        self.__tooltip_inflight.discard(path)
+        if self.__tooltip_cache.get(path, "").find("Size: ...") >= 0:
+            del self.__tooltip_cache[path]
 
     @qt.pyqtSlot(str, object)
     def on_tooltip_ready(self, path: str, text: object) -> None:
@@ -6295,7 +7645,11 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
     """
 
     def display_directory(
-        self, directory: str, disk: bool = False, scroll_restore: bool = False
+        self,
+        directory: str,
+        disk: bool = False,
+        scroll_restore: bool = False,
+        then: Callable[[bool], None] | None = None,
     ) -> bool:
         """Populate the view with the contents of *directory*.
 
@@ -6308,9 +7662,133 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         The one exception is a freshly created explorer, which has no model
         to keep (eg. a restored layout pointing at a now protected folder):
         it gets a well-formed empty listing instead of no model at all.
+
+        The directory is read on a worker thread. Up to LISTING_SYNC_WAIT_S
+        is waited for it, which covers any local directory, and the listing
+        then lands before this returns, exactly as before. A slower read (a
+        network share, an offline drive) returns True at once with the old
+        listing still shown and the tab's spinner on; the listing lands, or
+        the error is reported, when the read finishes -- unless a newer
+        listing was asked for meanwhile, which supersedes it. *then* is
+        called with the final result either way, which is where callers put
+        what has to follow the landing (history, selection).
         """
         # Rebuilding the listing replaces the row a root edit is open on: do
         # not leave an edit behind that points at a row the model dropped.
+        if self.editing_root_item is not None:
+            self.__reset_root_edit()
+        if not isinstance(directory, str):
+            return False
+        pending: _ListingRequest | None = self.__pending_listing
+        is_reload: bool = self.current_viewed_directory is not None and (
+            self.__path_key(directory) == self.__path_key(self.current_viewed_directory)
+        )
+        if (
+            is_reload
+            and pending is not None
+            and self.__path_key(pending.directory) != self.__path_key(directory)
+        ):
+            # A refresh of the directory being left while a slow navigation
+            # is pending: the navigation wins, the refresh would only cancel it.
+            if then is not None:
+                then(False)
+            return True
+        request: _ListingRequest = _ListingRequest(
+            directory,
+            disk,
+            scroll_restore,
+            self.__nav_traversing,
+            then,
+            # A reload wants the directory as it is now, so it never reuses a
+            # read that started before the change it reloads for.
+            self.__scan_for(directory, fresh=is_reload),
+        )
+        self.__pending_listing = request
+        if request.scan.done.wait(LISTING_SYNC_WAIT_S):
+            return self.__complete_listing(request)
+        self.__show_listing_wait(True)
+        self.main_form.display.write_to_statusbar(
+            "Listing '{}' ...".format(directory), 3000
+        )
+        return True
+
+    def __scan_for(self, directory: str, fresh: bool = False) -> _DirectoryScan:
+        """The read of *directory* already under way, or a new one (always a
+        new one when *fresh*)."""
+        key: str = self.__path_key(directory)
+        running: _DirectoryScan | None = self.__scans.get(key)
+        if not fresh and running is not None and not running.done.is_set():
+            return running
+        scan: _DirectoryScan = _DirectoryScan(directory, self.__notify_scanned)
+        self.__scans[key] = scan
+        return scan
+
+    def __notify_scanned(self, scan: _DirectoryScan) -> None:
+        """Worker thread: hand a finished read to the GUI thread."""
+        try:
+            self.__listing_scanned.emit(scan)
+        except RuntimeError:
+            pass  # the explorer was destroyed while the directory was read
+
+    @qt.pyqtSlot(object)
+    def __on_listing_scanned(self, scan: object) -> None:
+        """A read finished; land the listing still waiting for it, if any."""
+        finished: _DirectoryScan = cast(_DirectoryScan, scan)
+        key: str = self.__path_key(finished.directory)
+        if self.__scans.get(key) is finished:
+            del self.__scans[key]
+        request: _ListingRequest | None = self.__pending_listing
+        if request is None or request.scan is not finished:
+            return  # landed already, or superseded by a newer listing
+        if self.__editing_in_progress():
+            # Replacing the model under an open editor would drop the name
+            # being typed (Qt releases the editor without closeEditor).
+            # It lands when the editor closes.
+            self.__landing_after_edit = True
+            return
+        self.__complete_listing(request)
+
+    def __land_pending(self) -> None:
+        """Land a listing that finished while an editor was open."""
+        request: _ListingRequest | None = self.__pending_listing
+        if request is not None and request.scan.done.is_set():
+            self.__complete_listing(request)
+
+    def __show_listing_wait(self, waiting: bool) -> None:
+        """The tab's spinner while a slow read is pending."""
+        parent: Any = getattr(self, "_parent", None)
+        animate: Any = getattr(parent, "_set_wait_animation", None)
+        index_of: Any = getattr(parent, "indexOf", None)
+        if animate is None or index_of is None:
+            return
+        try:
+            animate(index_of(self), waiting)
+        except Exception:
+            pass  # cosmetic only
+
+    def __complete_listing(self, request: _ListingRequest) -> bool:
+        """Land *request* now that its read is done, then call its `then`."""
+        if self.__pending_listing is request:
+            self.__pending_listing = None
+            self.__show_listing_wait(False)
+        traversing: bool = self.__nav_traversing
+        self.__nav_traversing = request.traversing
+        self.__prescanned = request.scan
+        try:
+            readable: bool = self.__commit_listing(
+                request.directory, request.disk, request.scroll_restore
+            )
+        finally:
+            self.__prescanned = None
+            self.__nav_traversing = traversing
+        if request.then is not None:
+            request.then(readable)
+        return readable
+
+    def __commit_listing(
+        self, directory: str, disk: bool, scroll_restore: bool
+    ) -> bool:
+        """Show *directory*, whose read has finished (see display_directory)."""
         if self.editing_root_item is not None:
             self.__reset_root_edit()
         readable: bool = True
@@ -6327,24 +7805,63 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             if self.model() is not None:
                 return False
 
-        self._refresh_in_progress = True
+        # Watch the directory now shown. (A '_refresh_in_progress' flag used
+        # to be raised around this block to mute the watcher, but
+        # QFileSystemWatcher never emits from inside removePaths/addPath --
+        # its events arrive later through the event loop -- so the flag never
+        # muted anything and was removed.)
         watched_directories: list[str] = self.__file_watcher.directories()
         if len(watched_directories) > 0:
             self.__file_watcher.removePaths(watched_directories)
-        if readable and os.path.isdir(directory):
-            self.__file_watcher.addPath(directory)
-        self._refresh_in_progress = False
+        directory_stat: os.stat_result | None = None
+        if readable:
+            try:
+                directory_stat = os.stat(directory)
+            except OSError:
+                directory_stat = None
+        changed_during_scan: bool = False
+        if directory_stat is not None and stat.S_ISDIR(directory_stat.st_mode):
+            if not self.__file_watcher.addPath(directory):
+                # inotify watch limit, an unsupported file system, ...: the
+                # listing will not follow changes on its own. Say so once per
+                # listing instead of failing silently.
+                print(
+                    "ExCo: cannot watch '{}' for changes; use Refresh to "
+                    "update the listing.".format(directory),
+                    file=sys.stderr,
+                )
+            scan: _DirectoryScan | None = self.__prescanned
+            if (
+                scan is not None
+                and scan.started_mtime_ns is not None
+                and self.__path_key(scan.directory) == self.__path_key(directory)
+                and directory_stat.st_mtime_ns != scan.started_mtime_ns
+            ):
+                # An entry changed while the directory was being read, before
+                # the watch above existed: the listing may already be stale.
+                changed_during_scan = True
 
         scroll_position: tuple[int, int] = (
             self.horizontalScrollBar().value(),
             self.verticalScrollBar().value(),
         )
 
+        if readable and (
+            self.current_viewed_directory is None
+            or self.__path_key(self.current_viewed_directory)
+            != self.__path_key(directory)
+        ):
+            # A different directory: a reload still pending for the old one
+            # (a timer, or one postponed behind an editor) must not fire.
+            self.directory_changed_timer.stop()
+            self.__last_changed_path = None
+            self.__reload_after_edit = False
         self.current_viewed_directory = directory
         # A new listing invalidates every cached tooltip: sizes may have
-        # changed, and the items themselves are about to be rebuilt.
+        # changed, and the items themselves are about to be rebuilt. In-flight
+        # requests are kept: forgetting them started a duplicate walk for
+        # every hover after a refresh. Their result lands in the new cache.
         self.__tooltip_cache = {}
-        self.__tooltip_inflight = set()
         self.__tooltip_complete = set()
         self.__tooltip_current = None
         self.__preview_cache = {}
@@ -6371,6 +7888,11 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         self.__update_tab_title()
         if readable:
             self.__nav_record(NavLocation(directory, disk))
+        if changed_during_scan:
+            # Reload it once, exactly as if the watcher had seen the change
+            # (debounced and rate limited, selection kept).
+            self.__last_changed_path = directory
+            self.__schedule_watch_reload()
         return readable
 
     def __build_directory_model(
@@ -6409,7 +7931,7 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         return tree_model, base_item
 
     # ------------------------------------------------------------------
-    # Navigation history (back / forward / up)
+    # Navigation history (back / forward / up / home)
     # ------------------------------------------------------------------
     def __nav_same(self, first: NavLocation | None, second: NavLocation | None) -> bool:
         """Whether two locations are the same place ('D:' and 'd:/' are)."""
@@ -6439,45 +7961,59 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.__nav_current = location
         self.__update_nav_buttons()
 
-    def __nav_go(self, location: NavLocation) -> bool:
-        """Show *location* without recording it as a new navigation."""
+    def __nav_go(self, location: NavLocation, then: Callable[[bool], None]) -> bool:
+        """Show *location* without recording it as a new navigation.
+
+        *then* runs once the location has landed (at once, or after a slow
+        read), with whether it could be shown.
+        """
         self.__nav_traversing = True
         try:
             if location.path is None:
                 if data.platform != "Windows":
                     return False
                 self.display_windows_disks()
+                then(True)
                 return True
-            return bool(self.display_directory(location.path, disk=location.disk))
+            return bool(
+                self.display_directory(location.path, disk=location.disk, then=then)
+            )
         finally:
             self.__nav_traversing = False
+
+    def __nav_step(
+        self, source: list[NavLocation], destination: list[NavLocation]
+    ) -> bool:
+        """Back (*source* = back stack) or Forward (*source* = forward stack).
+
+        The entry moves between the stacks only once its listing has landed:
+        a target that has since been deleted or become unreadable reports the
+        usual error and leaves the history exactly as it was.
+        """
+        if not source:
+            return False
+        current: NavLocation | None = self.__nav_current
+        target: NavLocation = source[-1]
+
+        def landed(shown: bool) -> None:
+            if not shown:
+                return
+            if source and source[-1] is target:
+                source.pop()
+            if current is not None:
+                destination.append(current)
+            self.__update_nav_buttons()
+
+        return self.__nav_go(target, landed)
 
     def navigate_back(self) -> bool:
         """Go to the previous location. False when there is none, or it can
         no longer be shown (the error is reported and the history is kept)."""
-        if not self.__nav_back:
-            return False
-        current: NavLocation | None = self.__nav_current
-        if not self.__nav_go(self.__nav_back[-1]):
-            return False
-        self.__nav_back.pop()
-        if current is not None:
-            self.__nav_forward.append(current)
-        self.__update_nav_buttons()
-        return True
+        return self.__nav_step(self.__nav_back, self.__nav_forward)
 
     def navigate_forward(self) -> bool:
         """Undo the last Back. Same contract as `navigate_back`."""
-        if not self.__nav_forward:
-            return False
-        current: NavLocation | None = self.__nav_current
-        if not self.__nav_go(self.__nav_forward[-1]):
-            return False
-        self.__nav_forward.pop()
-        if current is not None:
-            self.__nav_back.append(current)
-        self.__update_nav_buttons()
-        return True
+        return self.__nav_step(self.__nav_forward, self.__nav_back)
 
     def navigate_up(self) -> bool:
         """Go to the parent directory -- or, from a drive root, to the drive
@@ -6491,14 +8027,27 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         if current is None or parent is None:
             return False
         came_from: str | None = current.path
+
+        def landed(shown: bool) -> None:
+            if shown and came_from is not None:
+                self.__select_path(came_from)
+
         if parent.path is None:
             self.display_windows_disks()
-            displayed: bool = True
-        else:
-            displayed = bool(self.display_directory(parent.path, disk=parent.disk))
-        if displayed and came_from is not None:
-            self.__select_path(came_from)
-        return displayed
+            landed(True)
+            return True
+        return bool(self.display_directory(parent.path, disk=parent.disk, then=landed))
+
+    def navigate_home(self) -> bool:
+        """Go to the current user's home directory.
+
+        Like Up this is a new navigation, so the place it leaves is pushed on
+        the back stack and Forward is cleared.
+        """
+        home: str = data.home_directory
+        if not home:
+            return False
+        return bool(self.display_directory(home))
 
     def __nav_parent(self, location: NavLocation | None) -> NavLocation | None:
         """The location Up leads to, or None (drive list, filesystem root)."""
@@ -6557,6 +8106,12 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 "Up",
                 "Alt+Up",
             ),
+            (
+                self.nav_home_button,
+                NavLocation(data.home_directory) if data.home_directory else None,
+                "Home",
+                "Alt+Home",
+            ),
         ]
         for button, target, verb, shortcut in targets:
             button.setEnabled(target is not None)
@@ -6568,6 +8123,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         self.__vcs_repo = None
         self.__vcs_key = None
         self.__vcs_snapshot = None
+        self.__vcs_fingerprint = None
+        components.vcsstatus.provider().hold(self, None)
         self.__vcs_update_label()
 
     def __vcs_refresh(self, directory: str) -> None:
@@ -6585,6 +8142,9 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         provider = components.vcsstatus.provider()
         self.__vcs_repo = repo
         self.__vcs_key = components.vcsstatus.VcsStatusProvider.key_for(repo, directory)
+        # Held while shown, so the cache never evicts it (nor stops watching
+        # its repository's metadata) under an idle tab.
+        provider.hold(self, self.__vcs_key)
         self.__vcs_snapshot = provider.cached(self.__vcs_key)
         self.__vcs_request(directory, repo)
         self.__vcs_update_label()
@@ -6618,14 +8178,14 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
     def __vcs_request(
         self, directory: str, repo: components.vcsstatus.RepoInfo
     ) -> None:
-        """Ask for fresh status, remembering what the directory looked like.
+        """Ask for fresh status.
 
-        The fingerprint is taken *before* the query starts, so an edit made
-        while it runs still differs from it at the next poll.
+        The poll baseline comes back with the answer
+        (`StatusSnapshot.fingerprints`): the provider's worker takes it just
+        before the query starts, so an edit made while it runs still differs
+        at the next poll -- and the directory scan no longer runs on the GUI
+        thread at every listing.
         """
-        self.__vcs_fingerprint = components.vcsstatus.directory_fingerprint(
-            directory, self.__vcs_is_ignored
-        )
         components.vcsstatus.provider().request(directory, repo)
 
     def __vcs_repository_block(
@@ -6651,13 +8211,6 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         lines.append("Changes: {}".format(snapshot.describe_counts()))
         return "\n".join(lines)
 
-    def __vcs_is_ignored(self, path: str) -> bool:
-        """Whether the snapshot marks *path* ignored (kept out of the poll)."""
-        snapshot = self.__vcs_snapshot
-        if snapshot is None:
-            return False
-        return snapshot.state_for(path) == components.vcsstatus.VcsState.IGNORED
-
     def __vcs_poll(self) -> None:
         """Re-query when a file in the listed directory changed on disk.
 
@@ -6671,17 +8224,55 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         directory = self.current_viewed_directory
         if repo is None or directory is None or not self.isVisible():
             return
-        fingerprint: int = components.vcsstatus.directory_fingerprint(
-            directory, self.__vcs_is_ignored
+        if self.__vcs_poll_pending:
+            return  # a slow (network) scan must not pile up behind itself
+        if components.vcsstatus.provider().is_running(self.__vcs_key):
+            return  # the answer under way brings a fresh baseline
+        # The scan runs on a worker thread: on a network share it is a round
+        # trip per entry, which stalled the GUI every POLL_INTERVAL_MS.
+        self.__vcs_poll_pending = True
+        skip = components.vcsstatus.ignored_by(self.__vcs_snapshot)
+        _HOVER.submit(
+            functools.partial(self.__compute_vcs_poll, directory, skip),
+            on_drop=self.__vcs_poll_dropped,
         )
-        if fingerprint != self.__vcs_fingerprint:
-            self.__vcs_request(directory, repo)
+
+    def __compute_vcs_poll(self, directory: str, skip: Any) -> None:
+        """Worker thread: fingerprint *directory*, then hand it back."""
+        fingerprint: int = components.vcsstatus.directory_fingerprint(directory, skip)
+        try:
+            self.__vcs_poll_result.emit(directory, fingerprint)
+        except RuntimeError:
+            pass  # the explorer was destroyed during the scan
+
+    def __vcs_poll_dropped(self) -> None:
+        self.__vcs_poll_pending = False
+
+    @qt.pyqtSlot(str, object)
+    def __on_vcs_poll_result(self, directory: str, fingerprint: object) -> None:
+        self.__vcs_poll_pending = False
+        repo = self.__vcs_repo
+        current = self.current_viewed_directory
+        if repo is None or current is None:
+            return
+        if self.__path_key(directory) != self.__path_key(current):
+            return  # the view moved on while the scan ran
+        if self.__vcs_fingerprint is None:
+            self.__vcs_fingerprint = int(cast(int, fingerprint))
+        elif fingerprint != self.__vcs_fingerprint:
+            self.__vcs_request(current, repo)
 
     @qt.pyqtSlot(str, object)
     def __on_vcs_status(self, key: str, snapshot: Any) -> None:
         if key != self.__vcs_key:
             return
         self.__vcs_snapshot = snapshot
+        directory: str | None = self.current_viewed_directory
+        if directory is not None:
+            fingerprints: dict[str, int] = getattr(snapshot, "fingerprints", {})
+            self.__vcs_fingerprint = fingerprints.get(
+                components.vcsstatus.path_key(directory)
+            )
         self.__vcs_update_label()
         if self.model() is not None:
             self.viewport().update()
@@ -6710,7 +8301,10 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.vcs_label.setToolTip("{}\n{}".format(repo.root, snapshot.error))
         else:
             self.vcs_label.setTextFormat(qt.Qt.TextFormat.RichText)
-            self.vcs_label.setText(snapshot.summary_rich())
+            link_color: str = components.vcsstatus.theme_link_color(
+                settings.get_theme()
+            )
+            self.vcs_label.setText(snapshot.summary_rich(link_color))
             self.vcs_label.setToolTip(
                 "{}\nClick '{}' for the branch, commit and more to copy".format(
                     repo.root, repo.kind

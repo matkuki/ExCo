@@ -190,6 +190,11 @@ class SystemPathManipulator(qt.QWidget):
 
     main_form: Any = None
     internals: Any = None
+    _status_bar: qt.QWidget
+    _status_label: qt.QLabel
+    _scroll: qt.QScrollArea
+    _rows_host: qt.QWidget
+    _rows_layout: qt.QVBoxLayout
 
     def __init__(self, parent: Any = None, main_form: Any = None) -> None:
         """Initialization"""
@@ -212,22 +217,66 @@ class SystemPathManipulator(qt.QWidget):
             self.internals = None
             self.setParent(None)
             self.deleteLater()
-        except:
+        except Exception:
             pass
 
     def _build_ui(self) -> None:
         """Create and layout all of the child widgets"""
         main_layout = qt.QVBoxLayout(self)
-        main_layout.setContentsMargins(6, 6, 6, 6)
-        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # Top status/action bar, matching the tree explorer's edge-to-edge bar.
+        self._status_bar = qt.QWidget(self)
+        self._status_bar.setObjectName("SystemPathTopBar")
+        self._status_bar.setFixedHeight(28)
+        bar_layout = qt.QHBoxLayout(self._status_bar)
+        bar_layout.setContentsMargins(8, 2, 8, 2)
+        bar_layout.setSpacing(8)
+
+        add_button = qt.QToolButton(self._status_bar)
+        add_button.setIcon(functions.create_icon("tango_icons/session-add.png"))
+        if data.on_windows:
+            add_button.setToolTip("Add a new user path entry")
+        else:
+            add_button.setToolTip("Add a new path entry")
+        add_button.setAutoRaise(True)
+        add_button.clicked.connect(lambda: self._add_empty_row(system=False))
+        bar_layout.addWidget(add_button)
+
+        self._status_label = qt.QLabel("", self._status_bar)
+        bar_layout.addWidget(self._status_label, 1)
+
+        reload_button = qt.QPushButton("Reload", self._status_bar)
+        reload_button.setToolTip(
+            "Discard unsaved changes and reload the PATH from the system"
+        )
+        reload_button.clicked.connect(self._reload)
+        bar_layout.addWidget(reload_button)
+
+        apply_button = qt.QPushButton("Apply", self._status_bar)
+        apply_button.setToolTip(
+            "Apply the changes to the current session and persist them to the OS "
+            "environment (modifying system entries requires administrator privileges)"
+        )
+        apply_button.clicked.connect(self._apply)
+        bar_layout.addWidget(apply_button)
+        main_layout.addWidget(self._status_bar)
+
+        # The content keeps its own inner margins while the bar runs edge to
+        # edge, the same split the tree explorer uses for its footer and tree.
+        content = qt.QWidget(self)
+        content_layout = qt.QVBoxLayout(content)
+        content_layout.setContentsMargins(6, 6, 6, 6)
+        content_layout.setSpacing(6)
 
         # Title label
-        title_label = qt.QLabel("PATH environment variable", self)
+        title_label = qt.QLabel("PATH environment variable", content)
         title_label.setAlignment(qt.Qt.AlignmentFlag.AlignCenter)
-        main_layout.addWidget(title_label)
+        content_layout.addWidget(title_label)
 
         # Scroll area that hosts the section group boxes
-        self._scroll = qt.QScrollArea(self)
+        self._scroll = qt.QScrollArea(content)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(qt.QFrame.Shape.NoFrame)
         self._rows_host = qt.QWidget(self._scroll)
@@ -236,7 +285,7 @@ class SystemPathManipulator(qt.QWidget):
         self._rows_layout.setSpacing(6)
         self._rows_layout.addStretch()
         self._scroll.setWidget(self._rows_host)
-        main_layout.addWidget(self._scroll, 1)
+        content_layout.addWidget(self._scroll, 1)
 
         # Section group boxes (global/system and user on Windows, single on Linux)
         if data.on_windows:
@@ -257,42 +306,10 @@ class SystemPathManipulator(qt.QWidget):
                 add_tooltip="Add a new path entry",
             )
 
-        # Bottom bar
-        bottom_layout = qt.QHBoxLayout()
-        bottom_layout.setSpacing(6)
-
-        add_button = qt.QToolButton(self)
-        add_button.setIcon(functions.create_icon("tango_icons/session-add.png"))
-        if data.on_windows:
-            add_button.setToolTip("Add a new user path entry")
-        else:
-            add_button.setToolTip("Add a new path entry")
-        add_button.setAutoRaise(True)
-        add_button.clicked.connect(lambda: self._add_empty_row(system=False))
-        bottom_layout.addWidget(add_button)
-
-        self._status_label = qt.QLabel("", self)
-        bottom_layout.addWidget(self._status_label, 1)
-
-        reload_button = qt.QPushButton("Reload", self)
-        reload_button.setToolTip(
-            "Discard unsaved changes and reload the PATH from the system"
-        )
-        reload_button.clicked.connect(self._reload)
-        bottom_layout.addWidget(reload_button)
-
-        apply_button = qt.QPushButton("Apply", self)
-        apply_button.setToolTip(
-            "Apply the changes to the current session and persist them to the OS "
-            "environment (modifying system entries requires administrator privileges)"
-        )
-        apply_button.clicked.connect(self._apply)
-        bottom_layout.addWidget(apply_button)
-
-        main_layout.addLayout(bottom_layout)
+        main_layout.addWidget(content, 1)
 
     def _set_status(self, text: str) -> None:
-        """Display a status/feedback message below the list"""
+        """Display a status/feedback message above the list"""
         self._status_label.setText(text)
 
     def _create_section(
@@ -474,6 +491,10 @@ QScrollArea {{
 }}
 QScrollArea > QWidget > QWidget {{
     background: {background};
+}}
+QWidget#SystemPathTopBar {{
+    background: {passive_background};
+    border-bottom: 1px solid {passive_border};
 }}
 QGroupBox {{
     background: transparent;

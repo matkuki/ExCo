@@ -240,6 +240,10 @@ class TextDiffer(qt.QWidget):
     # Emitted by the diff worker thread as (generation, result). Queued to the
     # GUI thread, where _diff_computed applies it.
     diff_computed = qt.pyqtSignal(object)
+    # Emitted by the diff worker thread as (generation, traceback_text) when
+    # 'compute_diff_rows' raised. Queued to the GUI thread, where _diff_failed
+    # clears the busy state and reports the error.
+    diff_failed = qt.pyqtSignal(object)
     # Class constants
     MARGIN_STYLE = qt.QsciScintilla.STYLE_LINENUMBER
     INDICATOR_UNIQUE_1 = 1
@@ -407,6 +411,7 @@ class TextDiffer(qt.QWidget):
         self.splitter.addWidget(self.editor_2)
         self.main_layout = qt.QVBoxLayout()
         self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
         self.main_layout.addWidget(self.splitter)
         # Set the layout
         self.setLayout(self.main_layout)
@@ -449,6 +454,7 @@ class TextDiffer(qt.QWidget):
         self._worker_stop = threading.Event()
         self._diff_generation = 0
         self.diff_computed.connect(self._diff_computed)
+        self.diff_failed.connect(self._diff_failed)
         # Set the theme
         self.set_theme(settings.get_theme())
         # Bind the next-difference keyboard shortcuts
@@ -463,7 +469,7 @@ class TextDiffer(qt.QWidget):
         self.compare(text_1, text_2)
 
     def _create_toolbar(self) -> None:
-        """Create a structured footer bar with side badges, diff stats and actions."""
+        """Create the structured top bar with side badges, diff stats and actions."""
         self.toolbar = qt.QWidget(self)
         self.toolbar.setObjectName("text_differ_toolbar")
         self.toolbar.setFixedHeight(28)
@@ -554,17 +560,18 @@ class TextDiffer(qt.QWidget):
         self.label_2.clicked.connect(self._open_side_2)
         toolbar_layout.addWidget(self.label_2)
 
-        self.main_layout.addWidget(self.toolbar)
+        # Match the tree explorer: the status/action bar sits above the content.
+        self.main_layout.insertWidget(0, self.toolbar)
 
     def _make_stat_label(self, object_name: str, layout: qt.QHBoxLayout) -> qt.QLabel:
-        """Create a colour-coded statistics chip for the footer bar."""
+        """Create a colour-coded statistics chip for the top bar."""
         label = qt.QLabel("", self.toolbar)
         label.setObjectName(object_name)
         layout.addWidget(label)
         return label
 
     def _make_vline(self, layout: qt.QHBoxLayout) -> None:
-        """Create a thin vertical separator for the footer bar."""
+        """Create a thin vertical separator for the top bar."""
         line = qt.QWidget(self.toolbar)
         line.setObjectName("text_differ_vline")
         line.setFixedWidth(1)
@@ -588,7 +595,7 @@ class TextDiffer(qt.QWidget):
         return "#{:s}".format(color.upper())
 
     def _apply_toolbar_theme(self, theme: dict[str, Any]) -> None:
-        """Style the footer bar with the colours of the active theme."""
+        """Style the top bar with the colours of the active theme."""
         accent_1 = self._solid_rgb(
             theme["textdiffercolors"]["indicator-unique-1-color"]
         )
@@ -605,7 +612,7 @@ class TextDiffer(qt.QWidget):
         style_sheet = """
 #text_differ_toolbar {{
     background-color: {};
-    border-top: 1px solid {};
+    border-bottom: 1px solid {};
 }}
 QPushButton#text_differ_side_1, QPushButton#text_differ_side_2,
 QPushButton#text_differ_action_button {{
@@ -735,7 +742,7 @@ QWidget#text_differ_vline {{
             setattr(self, attribute, shortcut)
 
     def _update_stats(self, unique_1: int, unique_2: int, similar: int) -> None:
-        """Update the colour-coded statistics chips in the footer bar."""
+        """Update the colour-coded statistics chips in the top bar."""
         self.diff_stat_unique_1.setText("{:d} unique".format(unique_1))
         self.diff_stat_unique_1.setToolTip(
             "Unique lines in '{:s}'".format(self.text_1_name)
@@ -1103,7 +1110,7 @@ QWidget#text_differ_vline {{
 
     def _set_busy(self, busy: bool) -> None:
         """
-        Show that a large diff is being computed, in the existing footer chips.
+        Show that a large diff is being computed, in the existing top-bar chips.
 
         No new widget: the three statistics labels are already the differ's
         status line, and _update_stats overwrites them when the result lands.
@@ -1138,12 +1145,36 @@ QWidget#text_differ_vline {{
             result: DiffResult = compute_diff_rows(text_1, text_2)
         except Exception:
             # A worker thread must not raise into the Qt main loop; report on
-            # the GUI thread like any other failure.
+            # the GUI thread like any other failure. The old code only
+            # printed the traceback and returned without emitting anything,
+            # so the statistics chips stayed on "computing..." forever and
+            # the user never saw an error.
+            error_text: str = traceback.format_exc()
             traceback.print_exc()
+            if not self._worker_stop.is_set():
+                self.diff_failed.emit((generation, error_text))
             return
         if self._worker_stop.is_set():
             return
         self.diff_computed.emit((generation, result))
+
+    def _diff_failed(self, payload: Any) -> None:
+        """
+        GUI-thread slot for a worker whose 'compute_diff_rows' raised.
+
+        Like '_diff_computed', it ignores a superseded generation and a
+        torn-down differ. Otherwise it ends the busy state and reports the
+        error in the REPL messages.
+        """
+        generation, error_text = payload
+        if generation != self._diff_generation or self._torn_down:
+            return
+        self._set_busy(False)
+        display: Any = getattr(self.main_form, "display", None)
+        if display is not None:
+            display.repl_display_error(
+                "Error computing the text difference!\n{}".format(error_text)
+            )
 
     def _diff_computed(self, payload: Any) -> None:
         """
@@ -1164,6 +1195,10 @@ QWidget#text_differ_vline {{
         self._worker_stop.set()
         try:
             self.diff_computed.disconnect(self._diff_computed)
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            self.diff_failed.disconnect(self._diff_failed)
         except (TypeError, RuntimeError):
             pass
 

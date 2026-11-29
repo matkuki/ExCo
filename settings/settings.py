@@ -14,6 +14,7 @@ import os
 import os.path
 import shutil
 import copy
+import sys
 import threading
 import traceback
 from collections import UserDict
@@ -25,6 +26,82 @@ import filefunctions
 import functions
 import settings.constants
 import settings.functions
+
+
+def _validate_session_group(group: Any, source: str, require_mk1_files: bool) -> None:
+    """Validate one legacy session group before any storage is mutated.
+
+    P2-3 fix (Autor: OpenCode / Big Pickle): MK-0/MK-1/MK-2 loaders used to
+    index nested dictionaries directly. A truncated or hand-edited legacy file
+    could therefore raise halfway through a migration after some settings had
+    already been replaced. Validation is read-only and runs first.
+    """
+    if not isinstance(group, dict):
+        raise ValueError(f"{source}: session group is not an object")
+    if not isinstance(group.get("name"), str):
+        raise ValueError(f"{source}: session group has no name")
+    if not isinstance(group.get("chain"), list):
+        raise ValueError(f"{source}: session group 'chain' is not a list")
+    if not isinstance(group.get("sessions", {}), dict):
+        raise ValueError(f"{source}: session group 'sessions' is not an object")
+    if not isinstance(group.get("groups", {}), dict):
+        raise ValueError(f"{source}: session group 'groups' is not an object")
+
+    for child in group.get("groups", {}).values():
+        _validate_session_group(child, source, require_mk1_files)
+
+    for session_name, session in group.get("sessions", {}).items():
+        if not isinstance(session_name, str) or not isinstance(session, dict):
+            raise ValueError(f"{source}: invalid session '{session_name}'")
+        if not isinstance(session.get("name"), str):
+            raise ValueError(f"{source}: session '{session_name}' has no name")
+        if not isinstance(session.get("chain"), list):
+            raise ValueError(f"{source}: session '{session_name}' has no chain")
+        if require_mk1_files:
+            for window_key in (
+                "main-window-files",
+                "upper-window-files",
+                "lower-window-files",
+            ):
+                window = session.get(window_key)
+                if not isinstance(window, dict) or not isinstance(
+                    window.get("files"), list
+                ):
+                    raise ValueError(
+                        f"{source}: session '{session_name}' has no '{window_key}.files'"
+                    )
+
+
+def _validate_migration_data(
+    settings_data: Any, source: str, require_mk1_files: bool = False
+) -> dict[str, Any]:
+    """Return validated legacy settings data, or raise ValueError."""
+    if not isinstance(settings_data, dict):
+        raise ValueError(f"{source}: settings root is not an object")
+    sessions = settings_data.get("stored_sessions")
+    if not isinstance(sessions, dict):
+        raise ValueError(f"{source}: 'stored_sessions' is not an object")
+    _validate_session_group(sessions.get("main"), source, require_mk1_files)
+    return settings_data
+
+
+def _validate_mk0_data(old_data: Any, source: str) -> dict[str, Any]:
+    """Validate the dictionary returned by the MK-0 Python settings parser."""
+    if not isinstance(old_data, dict):
+        raise ValueError(f"{source}: settings root is not an object")
+    for key in ("theme", "recent_files", "sessions", "context_menu_functions"):
+        if key not in old_data:
+            raise ValueError(f"{source}: missing '{key}'")
+    if not isinstance(old_data["recent_files"], list):
+        raise ValueError(f"{source}: 'recent_files' is not a list")
+    if not isinstance(old_data["sessions"], dict):
+        raise ValueError(f"{source}: 'sessions' is not an object")
+    if not isinstance(old_data["context_menu_functions"], dict):
+        raise ValueError(f"{source}: 'context_menu_functions' is not an object")
+    for name, session in old_data["sessions"].items():
+        if not isinstance(name, str) or not isinstance(session, dict):
+            raise ValueError(f"{source}: invalid session '{name}'")
+    return old_data
 
 
 class SettingsManipulator:
@@ -66,19 +143,73 @@ class SettingsManipulator:
             old_files: dict[str, str] = {}
             for k, v in settings.constants.settings_filename.items():
                 old_files[k] = functions.unixify_join(data.settings_directory, v)
-            if os.path.isfile(old_files["mark-2"]):
-                # Convert MK-II setting file to to MK-III
-                self.__load_mk2(old_files["mark-2"])
-            elif os.path.isfile(old_files["mark-1"]):
-                # Convert MK-I setting file to to MK-II
-                self.__load_mk1(old_files["mark-2"])
-            elif os.path.isfile(old_files["mark-0"]):
-                # Convert MK-0 setting file to to MK-1
-                self.__load_mk0(old_files["mark-0"])
-            else:
-                self.sessions.set_sessions(self.sessions.get_sessions())
+            try:
+                if os.path.isfile(old_files["mark-2"]):
+                    # Convert MK-II setting file to to MK-III
+                    self.__load_mk2(old_files["mark-2"])
+                elif os.path.isfile(old_files["mark-1"]):
+                    # P0-1 fix (Autor: OpenCode / Big Pickle): an MK-1-only
+                    # upgrade must open mark-1, not the absent mark-2 path.
+                    # Convert MK-I setting file to MK-III
+                    self.__load_mk1(old_files["mark-1"])
+                elif os.path.isfile(old_files["mark-0"]):
+                    # Convert MK-0 setting file to to MK-1
+                    self.__load_mk0(old_files["mark-0"])
+                else:
+                    self.sessions.set_sessions(self.sessions.get_sessions())
+            except (
+                OSError,
+                ImportError,
+                SyntaxError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+            ) as error:
+                # P2-3 fix (Autor: OpenCode / Big Pickle): a malformed legacy
+                # file no longer aborts startup or partially replaces settings.
+                # The old file is never written or deleted on this path; start
+                # from defaults and let the normal loader create MK-3 storage.
+                traceback.print_exc()
+                print(
+                    f"ExCo: legacy settings migration failed ({error}); "
+                    "the old file was left untouched.",
+                    file=sys.stderr,
+                )
+                self.storage.data.clear()
+                self.storage.update_without_saving(
+                    copy.deepcopy(settings.constants.default_settings)
+                )
+                # Keep the active MK-3 path: default_settings was computed at
+                # import time and can still point at the real user directory.
+                self.set("settings_filename_with_path", self.active_settings_file)
+                self.sessions.set_sessions(
+                    copy.deepcopy(
+                        settings.constants.default_settings["stored_sessions"]
+                    )
+                )
         # Load the settings from the settings file
         self.load_settings()
+        # Also correct the install-location keys when the load above failed
+        # (on success 'load_settings' has done this already).
+        self.__apply_runtime_paths()
+
+    def __apply_runtime_paths(self) -> None:
+        """
+        Point 'application-directory' and 'resources-directory' at the Ex.Co.
+        installation that is running now.
+
+        The two keys are part of 'default_settings', so they are saved into
+        the user's settings file, and saved values win over the defaults on
+        load. After Ex.Co. was moved or reinstalled, the session source
+        loader ('Sessions.exco_restore') and the About dialog went on using
+        the *old* location. They are not user preferences, so the live values
+        always replace the stored ones. The values are written straight into
+        the in-memory storage: no save, no change notification, and no
+        dependency on the settings error lock.
+        """
+        self.storage.data["application-directory"] = data.application_directory
+        self.storage.data["resources-directory"] = data.resources_directory
 
     def __load_mk0(self, old_file_path: str) -> None:
         oldsettings: Any = None
@@ -86,12 +217,18 @@ class SettingsManipulator:
             import settings.old.settings as oldsettings_module
 
             oldsettings = oldsettings_module
-        except Exception:
-            pass
+        except ImportError as error:
+            # P2-4 fix (Autor: OpenCode / Big Pickle): a missing legacy parser
+            # is a real diagnostic, not an invisible reason to lose sessions.
+            print(
+                f"ExCo: MK-0 settings parser is unavailable: {error}", file=sys.stderr
+            )
         if oldsettings is None:
             self.sessions.set_sessions(self.sessions.get_sessions())
             return
-        old_data = oldsettings.parse_settings_file(old_file_path)
+        old_data = _validate_mk0_data(
+            oldsettings.parse_settings_file(old_file_path), old_file_path
+        )
         for k, v in old_data["sessions"].items():
             v["Name"] = k
         self.set("theme", old_data["theme"])
@@ -101,11 +238,17 @@ class SettingsManipulator:
 
     def __load_mk1(self, old_file_path: str) -> None:
         # Load data from file
-        settings_data: dict[str, Any] = cast(
-            dict[str, Any], functions.load_json_file(old_file_path)
+        settings_data: dict[str, Any] = _validate_migration_data(
+            cast(dict[str, Any], functions.load_json_file(old_file_path)),
+            old_file_path,
+            require_mk1_files=True,
         )
+        # P2-3 fix (Autor: OpenCode / Big Pickle): the complete MK-1 shape is
+        # checked above, before update_without_saving can touch live settings.
         # Update storage
         self.storage.update_without_saving(settings_data)
+        # Persist the migrated data once; see 'update_without_saving'.
+        self.storage.save()
         # Overwrite settings with the active settings file
         self.set("settings_filename_with_path", self.active_settings_file)
 
@@ -161,11 +304,16 @@ class SettingsManipulator:
 
     def __load_mk2(self, old_file_path: str) -> None:
         # Load data from file
-        settings_data: dict[str, Any] = cast(
-            dict[str, Any], functions.load_json_file(old_file_path)
+        settings_data: dict[str, Any] = _validate_migration_data(
+            cast(dict[str, Any], functions.load_json_file(old_file_path)),
+            old_file_path,
         )
+        # P2-3 fix (Autor: OpenCode / Big Pickle): validate first so a truncated
+        # MK-2 file cannot leave a half-migrated settings storage behind.
         # Update storage
         self.storage.update_without_saving(settings_data)
+        # Persist the migrated data once; see 'update_without_saving'.
+        self.storage.save()
         # Overwrite settings with the active settings file
         self.set("settings_filename_with_path", self.active_settings_file)
         # Update the settings to the new file
@@ -208,10 +356,30 @@ class SettingsManipulator:
 
         self.set("recent_files", [])
 
-    def load_settings(self) -> bool:
+    def load_settings(self, latch_on_error: bool = True) -> bool:
         """
-        Load all setting from the settings file
+        Load all setting from the settings file.
+
+        Args:
+            latch_on_error: When True (the start-up load in '__init__'), a
+                failure sets the error lock. After that every 'set()' raises,
+                so a settings file that could not be read is never
+                overwritten with defaults. Pass False for a *refresh* of
+                settings that already loaded fine (see 'Sessions.get_group').
+                A failure then keeps the in-memory settings (nothing is
+                reset to defaults) and does not latch the lock.
+
+        A successful load clears the error lock again: the storage then
+        mirrors the file on disk, so writing it back is safe.
+
+        Why the distinction: 'Sessions.get_group' re-reads the file on every
+        session lookup. When every failure latched the lock, one transient
+        read error (e.g. the file briefly locked on Windows while another
+        Ex.Co. instance replaced it) disabled saving settings for the rest
+        of the session.
         """
+        # A failed refresh restores this, so it never changes the lock state
+        lock_before_load: bool = self.__error_lock
         try:
             # Load data from file
             settings_data: dict[str, Any] = cast(
@@ -221,6 +389,18 @@ class SettingsManipulator:
 
             # Update storage
             self.storage.update_without_saving(settings_data)
+            # The file was read and parsed and the storage now mirrors it, so
+            # writing settings back is safe again: lift a lock that an earlier
+            # failed load may have set (see the docstring). This has to happen
+            # here, *before* 'set_sessions' below, which saves through 'set()'
+            # and would otherwise raise on the still-latched lock, making a
+            # successful reload impossible. A failure later in this method
+            # (e.g. a missing "stored_sessions") latches the lock again in the
+            # handler below.
+            self.__error_lock = False
+            # The install-location keys must describe the code that is
+            # running now, not whatever was saved earlier.
+            self.__apply_runtime_paths()
 
             # Sessions
             self.sessions.set_sessions(settings_data["stored_sessions"])
@@ -230,10 +410,26 @@ class SettingsManipulator:
                 self.sessions.set_sessions(self.sessions.get_sessions())
             # Return success
             return True
-        except:
+        except (
+            OSError,
+            UnicodeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ) as error:
+            # P2-4 fix (Autor: OpenCode / Big Pickle): only data/file failures
+            # latch the error lock; every failure now leaves a traceback and the
+            # offending path in the output log.
             traceback.print_exc()
-            # Set the error flag
-            self.__error_lock = True
+            print(
+                f"ExCo: failed to load '{self.storage.get('settings_filename_with_path')}': {error}",
+                file=sys.stderr,
+            )
+            # Set the error flag, unless this was only a refresh of settings
+            # that are already loaded (see the docstring): a failed refresh
+            # leaves the lock exactly as it was before the attempt.
+            self.__error_lock = True if latch_on_error else lock_before_load
             # Return error
             return False
 
@@ -467,8 +663,9 @@ class Sessions:
         Returns None when any group in the chain is missing, instead of
         raising KeyError out of a Qt slot.
         """
-        # Update sessions
-        self.__parent.load_settings()
+        # Update sessions. This is a refresh of already-loaded settings, so a
+        # transient read failure must not latch the settings error lock.
+        self.__parent.load_settings(latch_on_error=False)
 
         group = self.__sessions.get("main")
         if group is None:
@@ -807,9 +1004,33 @@ class SettingsStorage(UserDict[str, Any]):
         Useful for batch updates where you'll manually call save() later.
         This method will *not* perform recursive dictionary merging.
         It will overwrite entire dictionaries if present in 'other' or 'kwargs'.
+
+        The values are written straight into 'self.data'. The old version
+        called 'UserDict.update', which assigns through the overridden
+        '__setitem__', so it *did* save the whole file to disk and notify
+        every change listener once per changed key: the opposite of what the
+        name and this docstring promise. A migration rewrote the settings
+        file once per key. A caller that needs the result on disk must call
+        'save()' afterwards: a following 'set(...)' does NOT do it when the
+        value it sets already equals the stored one (that is exactly the case
+        for 'stored_sessions' after a migration, which therefore called
+        'save()' explicitly).
+
+        Mutable values are deep-copied, as '__setitem__' does, so a caller
+        that keeps mutating its own dict cannot change the stored settings
+        behind the storage's back.
         """
-        super().update(other, **kwargs)
+        incoming: dict[str, Any] = {}
+        if other:
+            incoming.update(other.items() if hasattr(other, "keys") else other)
+        incoming.update(kwargs)
+        for key, value in incoming.items():
+            self.data[key] = copy.deepcopy(value)
         self.echo("Settings updated without saving to disk.")
+
+    def save(self) -> None:
+        """Write the current in-memory settings to disk now (one write)."""
+        self.__save()
 
     def clear(self) -> None:
         """

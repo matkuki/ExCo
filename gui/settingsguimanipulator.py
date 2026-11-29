@@ -49,7 +49,7 @@ class SettingsGuiManipulator(qt.QFrame):
                 child_widget.deleteLater()
             self.setParent(None)
             self.deleteLater()
-        except:
+        except Exception:
             pass
 
     def __init__(self, parent=None, main_form=None) -> None:
@@ -123,6 +123,9 @@ class SettingsGuiManipulator(qt.QFrame):
             ),
             "open-new-files-in-open-instance": lambda v: self._set_check(
                 self.open_in_instance_checkbox, bool(v)
+            ),
+            "focus_message_log_on_update": lambda v: self._set_check(
+                self.focus_message_log_checkbox, bool(v)
             ),
             "max-number-of-recent-files": lambda v: self._set_spin(
                 self.recent_files_spin, int(v)
@@ -551,6 +554,22 @@ class SettingsGuiManipulator(qt.QFrame):
             functools.partial(self.__simple_setting, "default_drop_ratio")
         )
         general_layout.addWidget(self.drop_ratio_spin, 3, 1)
+        # Whether adding text to the Message Log (the "REPL MESSAGES" tab)
+        # also brings that tab to the front
+        focus_label = qt.QLabel("Focus Message Log window on update:", general_group)
+        focus_label.setToolTip(
+            "Bring the Message Log tab to the front whenever a message is added to it"
+        )
+        general_layout.addWidget(focus_label, 3, 2)
+        self.focus_message_log_checkbox = qt.QCheckBox(general_group)
+        self.focus_message_log_checkbox.setToolTip(focus_label.toolTip())
+        self.focus_message_log_checkbox.setChecked(
+            bool(settings.get("focus_message_log_on_update"))
+        )
+        self.focus_message_log_checkbox.toggled.connect(
+            functools.partial(self.__simple_setting, "focus_message_log_on_update")
+        )
+        general_layout.addWidget(self.focus_message_log_checkbox, 3, 3)
         general_group.setLayout(general_layout)
         self.__register_group(
             general_group,
@@ -568,6 +587,10 @@ class SettingsGuiManipulator(qt.QFrame):
             "split",
             "ratio",
             "pane",
+            "message",
+            "log",
+            "focus",
+            "update",
         )
 
         # ------------------------------------------------------------------

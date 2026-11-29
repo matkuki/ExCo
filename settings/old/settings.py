@@ -258,9 +258,16 @@ class Session:
         self.storage = {}
 
     @staticmethod
-    def parse(session_dict):
+    def parse(session_name, session_dict):
         """
-        Parse a session dictionary into a session object.
+        Parse the dictionary of the session called 'session_name' into a
+        session object. A window entry may be a plain file list (the oldest
+        format) or a dict with "current-index" and "files".
+
+        This used to take only the dictionary and read the undefined names
+        'in_sessions' and 'session', so it raised NameError if it was ever
+        called; it is now what 'Settings._parse_sessions' uses per session.
+
         Example dictionary:
 
             'application': {
@@ -283,10 +290,14 @@ class Session:
                 ],
             },
         """
-        session = Session(session)
-        session.group = in_sessions[session]["Group"]
+        session = Session(session_name)
+        session.group = session_dict["Group"]
         for w in WINDOWS:
-            session.storage[w] = in_sessions[session][w]
+            items = session_dict[w]
+            if isinstance(items, list):
+                session.storage[w] = {"current-index": 0, "files": items}
+            else:
+                session.storage[w] = items
         return session
 
 
@@ -365,18 +376,7 @@ class SettingsFileManipulator:
     def _parse_sessions(self, in_sessions):
         parsed_sessions = []
         for session in in_sessions:
-            current_session = Session(session)
-            current_session.group = in_sessions[session]["Group"]
-            for w in WINDOWS:
-                items = in_sessions[session][w]
-                if isinstance(items, list):
-                    current_session.storage[w] = {
-                        "current-index": 0,
-                        "files": items,
-                    }
-                else:
-                    current_session.storage[w] = items
-            parsed_sessions.append(current_session)
+            parsed_sessions.append(Session.parse(session, in_sessions[session]))
         return parsed_sessions
 
     def write_settings_file(
@@ -435,7 +435,7 @@ class SettingsFileManipulator:
                 settings_lines.append(
                     "            'current-index': {},".format(fields["current-index"])
                 )
-                settings_lines.append("            'files': [".format(fields["current-index"]))
+                settings_lines.append("            'files': [")
                 for item in fields["files"]:
                     if isinstance(item, dict):
                         settings_lines.append("                {},".format(item))
@@ -507,7 +507,7 @@ class SettingsFileManipulator:
                 self.context_menu_functions = {}
             # Return success
             return True
-        except:
+        except Exception:
             traceback.print_exc()
             # Set the default settings values
             self.main_window_side = data.MainWindowSide.LEFT

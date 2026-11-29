@@ -81,6 +81,8 @@ from gui.themeindicator import ThemeIndicator
 from gui.treedisplays import (
     TreeDisplay,
     TreeExplorer,
+    background_operation,
+    stop_background_operation,
 )
 
 from .display import Display
@@ -228,7 +230,17 @@ class MainWindow(qt.QMainWindow):
 
         functions.repl_print = repl_print
         # Initialize layout
-        self.view.layout_init()
+        # When the last session is restored right after startup, building the
+        # default layout first is wasted work (the restore clears it). Messages
+        # shown before the restore have no tab to go to yet, so they are
+        # cached and dropped: the default layout's message tab was discarded
+        # by the restore anyway.
+        self._defer_layout_to_restore: bool = bool(
+            settings.get("restore_last_session")
+        ) and os.path.isfile(self._last_layout_filepath())
+        if self._defer_layout_to_restore:
+            self.display.repl_suppress()
+        self.view.layout_init(build_default_layout=not self._defer_layout_to_restore)
         # Set the initial window size according to the system resolution
         initial_size = self.view.function_wheel_overlay.size()
         initial_width = initial_size.width() * 14 / 10
@@ -282,12 +294,28 @@ class MainWindow(qt.QMainWindow):
                 "Nim lexers imported.", message_type=constants.MessageType.SUCCESS
             )
 
-    def __restore_last_session(self) -> None:
-        last_layout_filepath = functions.unixify_join(
+    def _last_layout_filepath(self) -> str:
+        return functions.unixify_join(
             data.settings_directory, settings.get("last-layout-filename")
         )
-        last_layout = functions.load_json_file(last_layout_filepath)
-        self.view.layout_restore(last_layout)
+
+    def __restore_last_session(self) -> None:
+        display: Any = self.display  # typed None on the class
+        if self._defer_layout_to_restore:
+            display.repl_discard_cached()
+        try:
+            last_layout = functions.load_json_file(self._last_layout_filepath())
+            self.view.layout_restore(last_layout)
+        except Exception:
+            if not self._defer_layout_to_restore:
+                raise
+            # The default layout was skipped, so an unreadable saved layout
+            # must fall back to it instead of leaving an empty window.
+            traceback.print_exc()
+            display.repl_discard_cached()
+            self.view.layout_restore(settings.constants.default_layout)
+        finally:
+            display.repl_unsuppress()
 
         # Open startup files AFTER layout restore completes
         if (
@@ -321,7 +349,7 @@ class MainWindow(qt.QMainWindow):
 
                     try:
                         win32gui.SetFocus(self.winId())
-                    except:
+                    except Exception:
                         pass
         elif event.type() == qt.QEvent.Type.Leave:
             if data.platform == "Windows":
@@ -333,7 +361,7 @@ class MainWindow(qt.QMainWindow):
                         handle = win32gui.WindowFromPoint(win32gui.GetCursorPos())
                         if handle in ExternalWidget.handle_cache:
                             win32gui.SetFocus(handle)
-                    except:
+                    except Exception:
                         traceback.print_exc()
 
                 qt.QTimer.singleShot(50, set_external_focus)
@@ -373,7 +401,7 @@ class MainWindow(qt.QMainWindow):
                             tab = self.open_file(file=arg)
                             if line is not None and tab is not None:
                                 tab.goto_line(line)
-                        except:
+                        except Exception:
                             self.display.repl_display_error(traceback.format_exc())
                     self.bring_to_foreground()
 
@@ -606,7 +634,7 @@ class MainWindow(qt.QMainWindow):
                 for variable in keywords[key].__dict__:
                     if str(variable)[0] != "_":
                         ac_list_sec.append(str(key) + "." + str(variable))
-            except:
+            except Exception:
                 pass
         # Return the tuple
         return (new_references, ac_list_prim, ac_list_sec)
@@ -680,7 +708,7 @@ class MainWindow(qt.QMainWindow):
         # Set the new current working directory
         self.set_cwd(path)
 
-    def closeEvent(self, event):
+    def closeEvent(self, event: qt.QCloseEvent) -> None:  # type: ignore[override]
         """
         Event that fires when the main window is closed
         """
@@ -696,9 +724,28 @@ class MainWindow(qt.QMainWindow):
                     event.ignore()
             else:
                 event.ignore()
+        # A tree explorer paste or delete runs on a daemon thread, which the
+        # interpreter would kill mid-operation: ask, then cancel and wait.
+        operation = background_operation() if event.isAccepted() else None
+        if operation is not None:
+            reply = YesNoDialog.warning(
+                "A {} is still running in the tree explorer!\n".format(operation)
+                + "Cancel it and quit?"
+            )
+            if reply == constants.DialogResult.Yes.value:
+                if not stop_background_operation(timeout=10.0):
+                    display: Any = self.display  # typed None on the class
+                    display.repl_display_warning(
+                        "The {} did not stop in time; quitting anyway.".format(
+                            operation
+                        )
+                    )
+            else:
+                event.ignore()
         # Store current session if needed
         if settings.get("restore_last_session"):
-            layout = self.view.layout_generate()
+            view: Any = self.view  # typed None on the class
+            layout = view.layout_generate()
             settings.save_last_layout(layout)
 
         # Stop background file monitoring only on a confirmed quit
@@ -1002,7 +1049,7 @@ class MainWindow(qt.QMainWindow):
 
             # Display the successful import
             self.display.write_to_statusbar("User functions imported successfully!")
-        except:
+        except Exception:
             message = "!! Error importing user functions !!"
             self.display.repl_display_error(
                 "{}\n{}".format(traceback.format_exc(), message)
@@ -1148,8 +1195,7 @@ class MainWindow(qt.QMainWindow):
                         message, message_type=constants.MessageType.ERROR
                     )
                     self.display.write_to_statusbar(message)
-                    tab_widget.widget(tab_widget.currentIndex()).setParent(None)
-                    tab_widget.removeTab(tab_widget.currentIndex())
+                    self.__discard_failed_tab(tab_widget)
                     return None
                 except OSError as error:
                     message = "Cannot read file:\n  '{}'\n  {}".format(
@@ -1157,23 +1203,24 @@ class MainWindow(qt.QMainWindow):
                     )
                     self.display.repl_display_error(message)
                     self.display.write_to_statusbar("File cannot be read!", 3000)
-                    tab_widget.widget(tab_widget.currentIndex()).setParent(None)
-                    tab_widget.removeTab(tab_widget.currentIndex())
+                    self.__discard_failed_tab(tab_widget)
                     return None
-                except:
+                except Exception:
                     message = "Unexpected error occured while opening file!"
                     self.display.repl_display_message(
                         message, message_type=constants.MessageType.ERROR
                     )
                     self.display.write_to_statusbar(message)
-                    tab_widget.widget(tab_widget.currentIndex()).setParent(None)
-                    tab_widget.removeTab(tab_widget.currentIndex())
+                    self.__discard_failed_tab(tab_widget)
                     return None
                 # Store the modification time for change detection
                 try:
-                    new_tab.modification_time = os.path.getmtime(in_file)
+                    opened_info = os.stat(in_file)
+                    new_tab.modification_time = opened_info.st_mtime
+                    new_tab.modification_size = opened_info.st_size
                 except OSError:
                     new_tab.modification_time = None
+                    new_tab.modification_size = None
                 # Reset the changed status of the current tab,
                 # because adding the file content line by line was registered as a text change
                 tab_widget.reset_text_changed()
@@ -1425,22 +1472,58 @@ class MainWindow(qt.QMainWindow):
             message = "Error rendering Markdown preview!\n{}".format(e)
             self.display.repl_display_error(message)
 
+    def __discard_failed_tab(self, tab_widget: Any) -> None:
+        """Remove the editor tab of a file that could not be read.
+
+        Goes through the editor's own teardown ('__del__', as
+        'TabWidget._signal_editor_tabclose' does), which emits 'editor_deleted'
+        and so gives back the path-watcher reference the editor took when it
+        was created. A bare 'setParent(None)' + 'removeTab' left that file
+        watched for the rest of the session.
+        """
+        index: int = tab_widget.currentIndex()
+        failed_tab: Any = tab_widget.widget(index)
+        tab_widget.removeTab(index)
+        if failed_tab is None:
+            return
+        teardown: Any = getattr(failed_tab, "__del__", None)
+        if teardown is not None:
+            teardown()
+        else:
+            failed_tab.setParent(None)
+
     def check_open_file(self, file_with_path, _type=constants.FileType.Text):
         """
         Check if a file is already open in one of the windows
         """
         found_tab_widget = None
         found_index = None
-        # Change the windows style path to the Unix style
-        file_with_path = file_with_path.replace("\\", "/")
+        # Compare normalized paths ('functions.normalize_path': absolute,
+        # normpath, and case-folded on Windows). Raw strings let 'C:/a.txt'
+        # and 'c:\\A.TXT' open as two editor tabs of one file on Windows, and
+        # the two then fought over the file's path-watcher entry.
+        if not file_with_path:
+            return found_tab_widget, found_index
+        target_key: str = functions.normalize_path(file_with_path)
+        target_name: str = os.path.normcase(os.path.basename(file_with_path))
+
+        def same_file(tab: Any) -> bool:
+            save_path: Any = getattr(tab, "save_path", None)
+            if not isinstance(save_path, str) or not save_path:
+                return False
+            return functions.normalize_path(save_path) == target_key
+
         for tab_widget in self.get_all_windows():
             # Loop through all of the documents in the tab widget
             if _type == constants.FileType.Text:
                 for i in range(tab_widget.count()):
                     # Check the file name and file name with path
+                    tab = tab_widget.widget(i)
+                    name: Any = getattr(tab, "name", None)
                     if (
-                        tab_widget.widget(i).name == os.path.basename(file_with_path)
-                        and tab_widget.widget(i).save_path == file_with_path
+                        isinstance(name, str)
+                        and os.path.normcase(name) == target_name
+                        and same_file(tab)
                     ):
                         # If the file is already open, get its index in the tab widget
                         found_tab_widget = tab_widget
@@ -1450,7 +1533,7 @@ class MainWindow(qt.QMainWindow):
                 for i in range(tab_widget.count()):
                     # Check the file name and file name with path
                     tab = tab_widget.widget(i)
-                    if isinstance(tab, HexView) and tab.save_path == file_with_path:
+                    if isinstance(tab, HexView) and same_file(tab):
                         # If the file is already open, get its index in the tab widget
                         found_tab_widget = tab_widget
                         found_index = i
@@ -1459,10 +1542,7 @@ class MainWindow(qt.QMainWindow):
                 for i in range(tab_widget.count()):
                     # Check the file name and file name with path
                     tab = tab_widget.widget(i)
-                    if (
-                        isinstance(tab, MarkdownViewer)
-                        and tab.save_path == file_with_path
-                    ):
+                    if isinstance(tab, MarkdownViewer) and same_file(tab):
                         # If the file is already open, get its index in the tab widget
                         found_tab_widget = tab_widget
                         found_index = i

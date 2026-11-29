@@ -55,7 +55,7 @@ if data.platform == "Windows":
         def __del__(self) -> None:
             try:
                 self.main_form.removeEventFilter(self)
-            except:
+            except Exception:
                 pass
             try:
                 if (
@@ -64,7 +64,7 @@ if data.platform == "Windows":
                 ):
                     ExternalWidget.handle_cache.remove(self.my_hwnd)
                 self.process_reference.kill()
-            except:
+            except Exception:
                 pass
 
         def set_my_hwnd(self, hwnd: int) -> None:
@@ -160,13 +160,13 @@ if data.platform == "Windows":
                     if int(cpid) == int(pid):
                         result = hwnd
                         return False
-            except:
+            except Exception:
                 pass
             return True
 
         try:
             win32gui.EnumWindows(callback, None)
-        except:
+        except Exception:
             pass
         return result
 

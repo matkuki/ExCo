@@ -166,12 +166,20 @@ QTabBar::tab:selected {{
                 self.tab_menu = None
             if event is None:
                 return
+            # A right-click on empty tab-bar space hits no tab: 'tabAt'
+            # returns -1 and 'widget(-1)' is None. Every action in the tab
+            # menu works on the clicked tab, and building the menu for None
+            # raised, so there is no menu to show here.
+            clicked_index = self.tabAt(event.pos())
+            if clicked_index < 0:
+                event.ignore()
+                return
             # Create the popup tab context menu
             menu = self._parent.TabMenu(
                 self,
                 self.main_form,
                 self._parent,
-                self._parent.widget(self.tabAt(event.pos())),
+                self._parent.widget(clicked_index),
                 event.pos(),
             )
             self.tab_menu = menu
@@ -238,8 +246,13 @@ QTabBar::tab:selected {{
             )
             clipboard_copy_action.triggered.connect(clipboard_copy)
             self.addAction(clipboard_copy_action)
-            # Copy path
-            if self.__check_for_editor(tab_widget):
+            # Copy path.
+            # The editor-only actions below are gated on the *clicked* tab
+            # ('widget'), because that is the tab they act on. They used to
+            # test the window's *current* tab instead, so right-clicking a
+            # terminal or tree tab while an editor tab was current tried to
+            # read 'widget.save_path' and raised: no menu appeared.
+            if self.__check_for_editor(widget):
                 clipboard_copy_path_action = qt.QAction(
                     "Copy document path to clipboard", self
                 )
@@ -255,7 +268,7 @@ QTabBar::tab:selected {{
                 clipboard_copy_path_action.triggered.connect(clipboard_path_copy)
                 self.addAction(clipboard_copy_path_action)
             # Text diff to focused editor
-            if self.__check_for_editor(tab_widget):
+            if self.__check_for_editor(widget):
                 # Check if a editor is focused
                 indicated_widget = main_form.get_tab_by_indication()
                 if (
@@ -272,7 +285,7 @@ QTabBar::tab:selected {{
                     )
                     self.addAction(diff_action)
             # Open path in explorer and hex-view
-            if self.__check_for_editor(tab_widget):
+            if self.__check_for_editor(widget):
                 # Open in Hex-View
                 def open_hex() -> None:
                     file_path = widget.save_path
@@ -294,7 +307,7 @@ QTabBar::tab:selected {{
                     action_open_md = qt.QAction("Open with Markdown Viewer", self)
                     action_open_md.triggered.connect(open_markdown)
                     action_open_md.setIcon(
-                        functions.create_icon("tango_icons/markdown.png")
+                        functions.create_icon("language_icons/markdown-original.svg")
                     )
                     self.addAction(action_open_md)
 
@@ -318,7 +331,7 @@ QTabBar::tab:selected {{
                     path = widget.save_path
                     try:
                         result = functions.open_item_in_explorer(path)
-                    except:
+                    except Exception:
                         result = False
                     if result == False:
                         main_form.display.repl_display_error(
@@ -355,15 +368,15 @@ QTabBar::tab:selected {{
             )
             self.addAction(close_other_action)
 
-        def __check_for_editor(self, tab_widget: Any) -> bool:
+        def __check_for_editor(self, widget: Any) -> bool:
             """
-            Function for checking is the basic widgets current tab is an editor
+            Return True if 'widget', the tab this menu was opened for, is a
+            CustomEditor (and so has the 'save_path' the editor actions use).
+
+            It used to take the TabWidget and test its *current* tab, which
+            is not necessarily the tab that was right-clicked.
             """
-            current_tab = tab_widget.currentWidget()
-            if isinstance(current_tab, CustomEditor) == True:
-                return True
-            else:
-                return False
+            return isinstance(widget, CustomEditor)
 
         def __create_diff_action(
             self,
@@ -515,7 +528,7 @@ QTabBar::tab:selected {{
                     self.drag_source = event.source()
                     self.drag_text = event.mimeData().text()
                     event.accept()
-            except:
+            except Exception:
                 return
 
     def __init_drag_data(self, e: Any) -> None:
@@ -862,6 +875,17 @@ QTabBar::tab:selected {{
         # '__del__' convention for the other tab types
         if hasattr(tab, "shutdown"):
             tab.shutdown()  # type: ignore[attr-defined]
+            # 'removeTab' does not delete the page: it stays a hidden child of
+            # this TabWidget's internal stack for as long as the window
+            # exists. Terminal, MarkdownViewer and HexView 'shutdown()' only
+            # release their resources, so every closed tab of those types
+            # used to stay alive until Ex.Co. exited. Schedule the deletion
+            # here. 'TextDiffer.shutdown()' already calls 'deleteLater()'
+            # itself, and Qt makes a second call harmless. (The '__del__'
+            # tab types delete themselves where needed, e.g.
+            # 'CustomEditor.__del__'.)
+            if not qt.sip.isdeleted(tab):
+                tab.deleteLater()
         elif hasattr(tab, "__del__"):
             tab.__del__()  # type: ignore[attr-defined]
         # Just in case, decrement the refcount of the tab (that's what del does)
@@ -956,8 +980,10 @@ QTabBar::tab:selected {{
 
     def close_tab(self, tab: Any = None, force: bool = False) -> bool:
         """Close a tab in the basic widget; returns True if a tab was closed"""
-        # Return if there are no tabs open
-        if self.count == 0:
+        # Return if there are no tabs open. 'count' must be called: the old
+        # 'self.count == 0' compared the bound method itself with 0, which
+        # is always False, so this early return never happened.
+        if self.count() == 0:
             return False
         # First check if a tab name was given
         if isinstance(tab, str):
@@ -987,7 +1013,7 @@ QTabBar::tab:selected {{
             current = self.currentWidget()
             if current is not None:
                 current.zoomIn()  # type: ignore[attr-defined]
-        except:
+        except Exception:
             pass
         # Update the margin width
         self.editor_update_margin()
@@ -999,7 +1025,7 @@ QTabBar::tab:selected {{
             current = self.currentWidget()
             if current is not None:
                 current.zoomOut()  # type: ignore[attr-defined]
-        except:
+        except Exception:
             pass
         # Update the margin width
         self.editor_update_margin()

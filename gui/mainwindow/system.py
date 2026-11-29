@@ -12,7 +12,7 @@ the MainWindow instance.
 
 import os
 import subprocess
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 import constants
 import data
@@ -161,6 +161,16 @@ class System:
                 message_type=constants.MessageType.ERROR,
             )
             self._parent.display.write_to_statusbar("Invalid search directory!", 2000)
+            return
+        elif result == -3:
+            # P0-3 fix (Autor: OpenCode / Big Pickle): surface a failed save
+            # instead of letting the caller treat -3 as an empty result list.
+            parent: Any = self._parent
+            parent.display.repl_display_message(
+                "Failed to save the replaced files!",
+                message_type=constants.MessageType.ERROR,
+            )
+            parent.display.write_to_statusbar("Failed to save files!", 2000)
             return
         # Check the return type
         if len(result) == 0:

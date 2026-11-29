@@ -239,7 +239,7 @@ def init_menubar(self) -> None:
                 # Focus the newly displayed tab
                 if current_window.count() > 0:
                     current_window.currentWidget().setFocus()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         close_tab_action = create_action(
@@ -295,7 +295,7 @@ def init_menubar(self) -> None:
         def copy() -> None:
             try:
                 self.get_tab_by_focus().copy()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         temp_string = "Copy any selected text in the currently "
@@ -311,7 +311,7 @@ def init_menubar(self) -> None:
         def cut() -> None:
             try:
                 self.get_tab_by_focus().cut()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         cut_action = create_action(
@@ -325,7 +325,7 @@ def init_menubar(self) -> None:
         def paste() -> None:
             try:
                 self.get_tab_by_focus().paste()
-            except:
+            except Exception:
                 pass
 
         paste_action = create_action(
@@ -339,7 +339,7 @@ def init_menubar(self) -> None:
         def undo() -> None:
             try:
                 self.get_tab_by_focus().undo()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         undo_action = create_action(
@@ -353,7 +353,7 @@ def init_menubar(self) -> None:
         def redo() -> None:
             try:
                 self.get_tab_by_focus().redo()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         redo_action = create_action(
@@ -367,7 +367,7 @@ def init_menubar(self) -> None:
         def select_all() -> None:
             try:
                 self.get_tab_by_focus().selectAll(True)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         select_all_action = create_action(
@@ -381,7 +381,7 @@ def init_menubar(self) -> None:
         def indent() -> None:
             try:
                 self.get_tab_by_focus().custom_indent()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         indent_action = create_action(
@@ -395,7 +395,7 @@ def init_menubar(self) -> None:
         def unindent() -> None:
             try:
                 self.get_tab_by_focus().custom_unindent()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         unindent_action = create_action(
@@ -410,7 +410,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DELWORDLEFT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         del_start_word_action = create_action(
@@ -426,7 +426,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DELWORDRIGHT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         del_end_word_action = create_action(
@@ -442,7 +442,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DELLINELEFT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         del_start_line_action = create_action(
@@ -458,7 +458,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DELLINERIGHT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         del_end_line_action = create_action(
@@ -474,7 +474,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DOCUMENTSTART)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         go_to_start_action = create_action(
@@ -490,7 +490,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DOCUMENTEND)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         go_to_end_action = create_action(
@@ -505,7 +505,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_PAGEUPEXTEND)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         select_page_up_action = create_action(
@@ -521,7 +521,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_PAGEDOWN)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         select_page_down_action = create_action(
@@ -537,7 +537,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DOCUMENTSTARTEXTEND)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         select_to_start_action = create_action(
@@ -553,7 +553,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_DOCUMENTENDEXTEND)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         select_to_end_action = create_action(
@@ -569,7 +569,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_PAGEUP)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         scroll_up_action = create_action(
@@ -584,7 +584,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_PAGEDOWN)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         scroll_down_action = create_action(
@@ -600,7 +600,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_LINECUT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         line_cut_action = create_action(
@@ -615,7 +615,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_LINECOPY)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         line_copy_action = create_action(
@@ -630,7 +630,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_LINEDELETE)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         line_delete_action = create_action(
@@ -646,7 +646,7 @@ def init_menubar(self) -> None:
             try:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 send_sci_message(qt.QsciScintillaBase.SCI_LINETRANSPOSE)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         line_transpose_action = create_action(
@@ -663,7 +663,7 @@ def init_menubar(self) -> None:
                 send_sci_message = self.get_tab_by_focus().SendScintilla
                 # send_sci_message(qt.QsciScintillaBase.SCI_LINEDUPLICATE)
                 send_sci_message(qt.QsciScintillaBase.SCI_SELECTIONDUPLICATE)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         line_duplicate_action = create_action(
@@ -735,7 +735,7 @@ def init_menubar(self) -> None:
                 temp_string += "search_forward=True,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('find("",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -765,7 +765,7 @@ def init_menubar(self) -> None:
                 temp_string += "search_forward=True,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('regex_find(r"",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -794,7 +794,7 @@ def init_menubar(self) -> None:
                 temp_string += "search_forward=True,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('find_and_replace("","",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -824,7 +824,7 @@ def init_menubar(self) -> None:
                 temp_string += "search_forward=True,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText(
                     'regex_find_and_replace(r"",r"",case_sensitive=False)'
                 )
@@ -853,7 +853,7 @@ def init_menubar(self) -> None:
                 temp_string += "case_sensitive=False,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('highlight("",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -880,7 +880,7 @@ def init_menubar(self) -> None:
                 temp_string += "case_sensitive=False,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('regex_highlight(r"",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -902,7 +902,7 @@ def init_menubar(self) -> None:
                         focused_tab._parent.name
                     )
                 )
-            except:
+            except Exception:
                 self.repl.setText("clear_highlights()")
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -922,7 +922,7 @@ def init_menubar(self) -> None:
                 temp_string = 'replace_in_selection("","",case_sensitive=False,'
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('replace_in_selection("","",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -942,7 +942,7 @@ def init_menubar(self) -> None:
                 temp_string = 'regex_replace_in_selection(r"",r"",case_sensitive=False,'
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText(
                     'regex_replace_in_selection(r"",r"",case_sensitive=False)'
                 )
@@ -976,7 +976,7 @@ def init_menubar(self) -> None:
                 temp_string += "case_sensitive=False,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('replace_all("","",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -1005,7 +1005,7 @@ def init_menubar(self) -> None:
                 temp_string += "case_sensitive=False,"
                 temp_string += 'window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(temp_string)
-            except:
+            except Exception:
                 self.repl.setText('regex_replace_all(r"",r"",case_sensitive=False)')
             self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
             self.repl.setFocus()
@@ -1023,7 +1023,7 @@ def init_menubar(self) -> None:
         def comment_uncomment() -> None:
             try:
                 self.get_tab_by_focus().toggle_comment_uncomment()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         toggle_comment_action = create_action(
@@ -1037,7 +1037,7 @@ def init_menubar(self) -> None:
         def toggle_autocompletions() -> None:
             try:
                 self.get_tab_by_focus().autocompletion_toggle()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         toggle_autocompletion_action = create_action(
@@ -1051,7 +1051,7 @@ def init_menubar(self) -> None:
         def toggle_wordwrap() -> None:
             try:
                 self.get_tab_by_focus().toggle_wordwrap()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         toggle_wrap_action = create_action(
@@ -1065,7 +1065,7 @@ def init_menubar(self) -> None:
         def reload_file() -> None:
             try:
                 self.get_tab_by_focus().reload_file()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         reload_file_action = create_action(
@@ -1117,7 +1117,7 @@ def init_menubar(self) -> None:
                 )
                 self.view.set_repl_type(constants.ReplType.SINGLE_LINE)
                 self.repl.setCursorPosition(self.repl.text().find(",window_name"))
-            except:
+            except Exception:
                 self.repl.setText("goto_line()")
                 self.repl.setCursorPosition(len(self.repl.text()) - 1)
             self.repl.setFocus()
@@ -1133,7 +1133,7 @@ def init_menubar(self) -> None:
         def special_indent_to_cursor() -> None:
             try:
                 self.get_tab_by_focus().indent_lines_to_cursor()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         temp_string = "Indent the selected lines to the current cursor position "
@@ -1182,7 +1182,7 @@ def init_menubar(self) -> None:
                 repl_text += ",case_sensitive=False,regular_expression=False"
                 repl_text += ',window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(repl_text)
-            except:
+            except Exception:
                 self.repl.setText(
                     'find_in_open_documents("",case_sensitive=False,regular_expression=False)'
                 )
@@ -1214,7 +1214,7 @@ def init_menubar(self) -> None:
                 repl_text += ",case_sensitive=False,regular_expression=False"
                 repl_text += ',window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(repl_text)
-            except:
+            except Exception:
                 self.repl.setText(
                     'find_replace_in_open_documents("","",case_sensitive=False,regular_expression=False)'
                 )
@@ -1246,7 +1246,7 @@ def init_menubar(self) -> None:
                 repl_text += ",case_sensitive=False,regular_expression=False"
                 repl_text += ',window_name="{}")'.format(focused_tab._parent.name)
                 self.repl.setText(repl_text)
-            except:
+            except Exception:
                 self.repl.setText(
                     'replace_all_in_open_documents("","",case_sensitive=False,regular_expression=False)'
                 )
@@ -1275,7 +1275,7 @@ def init_menubar(self) -> None:
                 focused_tab = self.get_used_tab()
                 selected_text = focused_tab.selectedText()
                 functions.open_url(selected_text)
-            except:
+            except Exception:
                 message = (
                     "Cannot open selected editor text in the system's web-browser!"
                 )
@@ -1661,7 +1661,7 @@ def init_menubar(self) -> None:
                 # Display the lexer change
                 message = "Lexer changed to: {}".format(lexer_name)
                 self.display.repl_display_message(message)
-            except:
+            except Exception:
                 message = "Error with lexer selection!\n"
                 message += "Select a window widget with an opened document first."
                 self.display.repl_display_error(traceback.format_exc())
@@ -1761,7 +1761,7 @@ def init_menubar(self) -> None:
         def select_tab_right() -> None:
             try:
                 self.get_window_by_child_tab().select_tab(constants.Direction.RIGHT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         select_tab_right_action = create_action(
@@ -1775,7 +1775,7 @@ def init_menubar(self) -> None:
         def select_tab_left() -> None:
             try:
                 self.get_window_by_child_tab().select_tab(constants.Direction.LEFT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         select_tab_left_action = create_action(
@@ -1789,7 +1789,7 @@ def init_menubar(self) -> None:
         def move_tab_right() -> None:
             try:
                 self.get_window_by_child_tab().move_tab(constants.Direction.RIGHT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         move_tab_right_action = create_action(
@@ -1803,7 +1803,7 @@ def init_menubar(self) -> None:
         def move_tab_left() -> None:
             try:
                 self.get_window_by_child_tab().move_tab(constants.Direction.LEFT)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         move_tab_left_action = create_action(
@@ -1817,7 +1817,7 @@ def init_menubar(self) -> None:
         def show_edge() -> None:
             try:
                 self.get_tab_by_focus().edge_marker_toggle()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         toggle_edge_action = create_action(
@@ -1831,7 +1831,7 @@ def init_menubar(self) -> None:
         def reset_zoom() -> None:
             try:
                 self.get_tab_by_focus()._parent.zoom_reset()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         reset_zoom_action = create_action(
@@ -1853,13 +1853,13 @@ def init_menubar(self) -> None:
                 current_tab = self.get_tab_by_focus()
                 current_line = current_tab.getCursorPosition()[0] + 1
                 self.bookmarks.add_mark_by_number(current_tab, current_line, number)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         def bookmark_toggle() -> None:
             try:
                 self.get_tab_by_focus().bookmarks.toggle()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         bookmark_menu = Menu("&Bookmarks", self.menubar)
@@ -1934,7 +1934,7 @@ def init_menubar(self) -> None:
         def toggle_line_endings() -> None:
             try:
                 self.get_tab_by_focus().toggle_line_endings()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         temp_string = "Toggle the visibility of the End-Of-Line characters "
@@ -1950,7 +1950,7 @@ def init_menubar(self) -> None:
         def toggle_cursor_line_highlighting() -> None:
             try:
                 self.get_tab_by_focus().toggle_cursor_line_highlighting()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         temp_string = "Toggle the visibility of the line that the cursor is"
@@ -2119,14 +2119,17 @@ def init_menubar(self) -> None:
             self.menubar.addMenu(testing_menu)
         testing_menu.installEventFilter(click_filter)
 
-        # Find all .py files in the testing directory
-        test_files = sorted(
-            [
-                f
-                for f in os.listdir(testing_dir)
-                if f.endswith(".py") and os.path.isfile(os.path.join(testing_dir, f))
-            ]
-        )
+        # Find all test scripts in testing subdirectories. Each test lives in
+        # its own directory (AGENTS.md), so top-level discovery would miss all.
+        test_files: list[tuple[str, str]] = []
+        for dirpath, _dirnames, filenames in os.walk(testing_dir):
+            for filename in sorted(filenames):
+                if not filename.endswith("_test.py"):
+                    continue
+                filepath = os.path.join(dirpath, filename)
+                rel_path = os.path.relpath(filepath, testing_dir).replace("\\", "/")
+                test_files.append((rel_path, filepath))
+        test_files.sort(key=lambda item: item[0])
 
         if not test_files:
             empty_action = qt.QAction("No test files", self)
@@ -2134,15 +2137,23 @@ def init_menubar(self) -> None:
             testing_menu.addAction(empty_action)
             return
 
-        for test_file in test_files:
-            filepath = os.path.join(testing_dir, test_file)
-            test_name = os.path.splitext(test_file)[0]
+        for rel_path, filepath in test_files:
+            test_name = os.path.splitext(rel_path)[0]
 
             def run_test(
                 checked: bool = False, fp: str = filepath, tn: str = test_name
             ) -> None:
                 process = qt.QProcess(self)
                 output_lines: list[str] = []
+                reported = {"value": False}
+                timeout_timer: qt.QTimer | None = None
+
+                def report_failure(message: str) -> None:
+                    if reported["value"]:
+                        return
+                    reported["value"] = True
+                    self.display.repl_display_error(message)
+                    process.deleteLater()
 
                 def on_stdout() -> None:
                     data = (
@@ -2165,8 +2176,10 @@ def init_menubar(self) -> None:
                 def on_finished(
                     exit_code: int, exit_status: qt.QProcess.ExitStatus
                 ) -> None:
-                    if hasattr(process, "_timeout_timer"):
-                        process._timeout_timer.stop()
+                    if timeout_timer is not None:
+                        timeout_timer.stop()
+                    if reported["value"]:
+                        return
                     output = "".join(output_lines)
                     if exit_code == 0:
                         if output:
@@ -2177,48 +2190,46 @@ def init_menubar(self) -> None:
                             self.display.repl_display_success(
                                 f"Test '{tn}' passed with no output."
                             )
+                        process.deleteLater()
                     else:
-                        self.display.repl_display_error(
+                        report_failure(
                             f"Test '{tn}' FAILED (exit {exit_code}):\n{output}"
                         )
-                    process.deleteLater()
 
                 def on_error(error: qt.QProcess.ProcessError) -> None:
-                    if hasattr(process, "_timeout_timer"):
-                        process._timeout_timer.stop()
+                    if timeout_timer is not None:
+                        timeout_timer.stop()
                     error_msg = {
                         qt.QProcess.ProcessError.FailedToStart: "Failed to start",
                         qt.QProcess.ProcessError.Crashed: "Crashed",
                         qt.QProcess.ProcessError.Timedout: "Timed out",
                     }.get(error, f"Error ({error})")
-                    self.display.repl_display_error(f"Test '{tn}' {error_msg}")
-                    process.deleteLater()
+                    report_failure(f"Test '{tn}' {error_msg}")
 
                 def on_timeout() -> None:
+                    if timeout_timer is not None:
+                        timeout_timer.stop()
                     process.kill()
                     output = "".join(output_lines)
-                    self.display.repl_display_error(
-                        f"Test '{tn}' timed out (30s):\n{output}"
-                    )
-                    process.deleteLater()
+                    report_failure(f"Test '{tn}' timed out (30s):\n{output}")
 
                 process.readyReadStandardOutput.connect(on_stdout)
                 process.readyReadStandardError.connect(on_stderr)
                 process.finished.connect(on_finished)
                 process.errorOccurred.connect(on_error)
 
-                timer = qt.QTimer(self)
-                timer.setSingleShot(True)
-                timer.timeout.connect(on_timeout)
-                timer.start(30000)
-                process._timeout_timer = timer
+                timeout_timer = qt.QTimer(self)
+                timeout_timer.setSingleShot(True)
+                timeout_timer.timeout.connect(on_timeout)
+                timeout_timer.start(30000)
 
+                process.setWorkingDirectory(data.application_directory)
                 process.start(sys.executable, [fp])
 
             action = create_action(
                 test_name,
                 None,
-                f"Run {test_file}",
+                f"Run {rel_path}",
                 None,
                 run_test,
             )
@@ -2257,7 +2268,7 @@ def init_menubar(self) -> None:
                 )
                 libraryfunctions.create_pdf_from_text(filepath, text)
                 libraryfunctions.open_pdf(filepath)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         print_pdf_action = create_action(
@@ -2281,7 +2292,7 @@ def init_menubar(self) -> None:
         # Python
         formatting_menu_python = Menu("Python", formatting_menu)
         formatting_menu.addMenu(formatting_menu_python)
-        temp_icon = functions.create_icon("language_icons/logo_python.png")
+        temp_icon = functions.create_icon("language_icons/python-original.svg")
         formatting_menu_python.setIcon(temp_icon)
 
         ## Formatting Python code
@@ -2299,7 +2310,7 @@ def init_menubar(self) -> None:
             def format_python_selection_func(code: str) -> None:
                 try:
                     self.tools.format_python_selected_text(library_name)
-                except:
+                except Exception:
                     self.display.repl_display_error(traceback.format_exc())
 
             return format_python_selection_func
@@ -2309,7 +2320,7 @@ def init_menubar(self) -> None:
                 f"Format Python code - selection - {fl}",
                 None,
                 f"Format Python code in the selected document's selected text using the {fl} library",
-                "language_icons/logo_python.png",
+                "language_icons/python-original.svg",
                 format_python_formatting_selection_func_generator(fl),
             )
             formatting_menu_python.addAction(format_python_action)
@@ -2323,7 +2334,7 @@ def init_menubar(self) -> None:
             def format_python_entire_text_func(code: str) -> None:
                 try:
                     self.tools.format_python_all_text(library_name)
-                except:
+                except Exception:
                     self.display.repl_display_error(traceback.format_exc())
 
             return format_python_entire_text_func
@@ -2333,7 +2344,7 @@ def init_menubar(self) -> None:
                 f"Format Python code - entire file - {fl}",
                 None,
                 f"Format Python code in the entire selected document using the {fl} library",
-                "language_icons/logo_python.png",
+                "language_icons/python-original.svg",
                 format_python_formatting_entire_text_func_generator(fl),
             )
             formatting_menu_python.addAction(format_python_action)
@@ -2341,7 +2352,7 @@ def init_menubar(self) -> None:
         # C / C++
         formatting_menu_c_cpp = Menu("C/C++", formatting_menu)
         formatting_menu.addMenu(formatting_menu_c_cpp)
-        temp_icon = functions.create_icon("language_icons/logo_c_cpp.png")
+        temp_icon = functions.create_icon("language_icons/cplusplus-original.svg")
         formatting_menu_c_cpp.setIcon(temp_icon)
 
         # Format C/C++ code for the entire file - clang-format
@@ -2349,7 +2360,7 @@ def init_menubar(self) -> None:
             def format_c_cpp_code_clang_format() -> None:
                 try:
                     self.tools.format_c_cpp_all_text("clang-format", style=style)
-                except:
+                except Exception:
                     self.display.repl_display_error(traceback.format_exc())
 
             return format_c_cpp_code_clang_format
@@ -2373,7 +2384,7 @@ def init_menubar(self) -> None:
                     "Format C/C++ code in the entire selected document "
                     f"using the clang-format library with the {style} style"
                 ),
-                "language_icons/logo_c_cpp.png",
+                "language_icons/cplusplus-original.svg",
                 create_c_cpp_format_fund(style),
             )
             formatting_menu_c_cpp.addAction(format_c_cpp_clang_format_action)
@@ -2381,13 +2392,13 @@ def init_menubar(self) -> None:
         # Zig
         formatting_menu_zip = Menu("Zig", formatting_menu)
         formatting_menu.addMenu(formatting_menu_zip)
-        temp_icon = functions.create_icon("language_icons/logo_zig.png")
+        temp_icon = functions.create_icon("language_icons/zig-original.svg")
         formatting_menu_zip.setIcon(temp_icon)
 
         def format_zig() -> None:
             try:
                 self.tools.format_zig_all_text()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         format_zig_action = create_action(
@@ -2396,7 +2407,7 @@ def init_menubar(self) -> None:
             (
                 "Format Zig code in the entire selected document using the 'zig fmt' command"
             ),
-            "language_icons/logo_zig.png",
+            "language_icons/zig-original.svg",
             format_zig,
         )
         formatting_menu_zip.addAction(format_zig_action)
@@ -2404,13 +2415,13 @@ def init_menubar(self) -> None:
         # Nim
         formatting_menu_nim = Menu("Nim", formatting_menu)
         formatting_menu.addMenu(formatting_menu_nim)
-        temp_icon = functions.create_icon("language_icons/logo_nim.png")
+        temp_icon = functions.create_icon("language_icons/nim-original.svg")
         formatting_menu_nim.setIcon(temp_icon)
 
         def format_nim() -> None:
             try:
                 self.tools.format_nim_file()
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         format_nim_action = create_action(
@@ -2420,7 +2431,7 @@ def init_menubar(self) -> None:
                 "Format Nim code in the entire selected document "
                 "using the 'nph' command line formatter"
             ),
-            "language_icons/logo_nim.png",
+            "language_icons/nim-original.svg",
             format_nim,
         )
         formatting_menu_nim.addAction(format_nim_action)
@@ -2441,7 +2452,7 @@ def init_menubar(self) -> None:
             def analyze_python_file_func() -> None:
                 try:
                     self.tools.analyze_python_file(library_name)
-                except:
+                except Exception:
                     self.display.repl_display_error(traceback.format_exc())
 
             return analyze_python_file_func
@@ -2451,7 +2462,7 @@ def init_menubar(self) -> None:
                 f"Analyze Python file - {al}",
                 None,
                 f"Analyze Python document using the {al} library",
-                "language_icons/logo_python.png",
+                "language_icons/python-original.svg",
                 analyze_python_file_func_generator(al.lower()),
             )
             analyzing_menu.addAction(analyze_python_action)
@@ -2469,14 +2480,14 @@ def init_menubar(self) -> None:
                 self.tools.pretty_print_text(
                     constants.FormatterType.JSON, sort_keys=False
                 )
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         pretty_print_json_action = create_action(
             "Pretty print JSON text",
             None,
             "Pretty print JSON text in the selected document",
-            "language_icons/logo_json.png",
+            "language_icons/json-original.svg",
             pretty_print_json,
         )
         pretty_print_menu.addAction(pretty_print_json_action)
@@ -2486,14 +2497,14 @@ def init_menubar(self) -> None:
                 self.tools.pretty_print_text(
                     constants.FormatterType.JSON, sort_keys=True
                 )
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         pretty_print_json_action = create_action(
             "Pretty print JSON text - with key sorting",
             None,
             "Pretty print JSON text with key sorting in the selected document",
-            "language_icons/logo_json.png",
+            "language_icons/json-original.svg",
             pretty_print_json_with_key_sorting,
         )
         pretty_print_menu.addAction(pretty_print_json_action)
@@ -2502,14 +2513,14 @@ def init_menubar(self) -> None:
         def pretty_print_xml() -> None:
             try:
                 self.tools.pretty_print_text(constants.FormatterType.XML)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         pretty_print_xml_action = create_action(
             "Pretty print XML text",
             None,
             "Pretty print XML text in the selected document",
-            "language_icons/logo_xml.png",
+            "language_icons/xml-original.svg",
             pretty_print_xml,
         )
         pretty_print_menu.addAction(pretty_print_xml_action)
@@ -2518,14 +2529,14 @@ def init_menubar(self) -> None:
         def pretty_print_html_with_beautifulsoup() -> None:
             try:
                 self.tools.pretty_print_text(constants.FormatterType.HTML_BeautifulSoup)
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         pretty_print_html_0_action = create_action(
             "Pretty print HTML text with BeautifulSoup",
             None,
             "Pretty print HTML text in the selected document with the BeautifulSoup library",
-            "language_icons/logo_html.png",
+            "language_icons/html5-original.svg",
             pretty_print_html_with_beautifulsoup,
         )
         pretty_print_menu.addAction(pretty_print_html_0_action)
@@ -2536,14 +2547,14 @@ def init_menubar(self) -> None:
                 self.tools.pretty_print_text(
                     constants.FormatterType.HTML_Python_Standard_Library
                 )
-            except:
+            except Exception:
                 self.display.repl_display_error(traceback.format_exc())
 
         pretty_print_html_1_action = create_action(
             "Pretty print HTML text with Python's Standard Libary",
             None,
             "Pretty print HTML text in the selected document with Python's Standard Libary",
-            "language_icons/logo_html.png",
+            "language_icons/html5-original.svg",
             pretty_print_html_with_python_stdlib,
         )
         pretty_print_menu.addAction(pretty_print_html_1_action)

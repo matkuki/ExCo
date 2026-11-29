@@ -571,8 +571,11 @@ QLineEdit[indicated=true] {{
             return
         new_font.setPointSize(new_font.pointSize() + 1)
         self.setFont(new_font)
-        new_font_metric = qt.QFontMetrics(new_font)
-        self.main_form.view.main_relation = new_font_metric.height() + 48
+        # Let the editor/REPL splitter re-fit the REPL pane to the new font
+        # height. This used to also write 'view.main_relation', a value
+        # nothing ever read, and then call a 'refresh_main_splitter' that did
+        # not exist, so the zoom raised AttributeError (see
+        # View.refresh_main_splitter).
         self.main_form.view.refresh_main_splitter()
 
     def decrease_text_size(self) -> None:
@@ -582,8 +585,7 @@ QLineEdit[indicated=true] {{
             return
         new_font.setPointSize(new_font.pointSize() - 1)
         self.setFont(new_font)
-        new_font_metric = qt.QFontMetrics(new_font)
-        self.main_form.view.main_relation = new_font_metric.height() + 48
+        # Re-fit the REPL pane to the new font height (see increase_text_size).
         self.main_form.view.refresh_main_splitter()
 
     """

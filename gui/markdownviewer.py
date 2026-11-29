@@ -20,7 +20,6 @@ from typing import Any, Optional
 
 import components.internals
 import components.markdownhtml
-import components.pathwatcher
 import constants
 import data
 import functions
@@ -33,6 +32,91 @@ from gui.menu import Menu
 def _is_word_char(character: str) -> bool:
     """Whether a character is part of a word rather than a separator"""
     return character.isalnum() or character == "_"
+
+
+# Raw HTML void elements have no closing partner. Qt's markdown parser keeps
+# looking for one, treats the rest of the document as the tag's content and
+# silently stops rendering it when it meets an unclosed <br>, <img> or <hr>.
+_VOID_ELEMENTS = frozenset(
+    "area base br col embed hr img input link meta param source track wbr".split()
+)
+# Quoted attribute values may themselves contain > or <.
+_VOID_TAG_RE = re.compile(
+    r"<([A-Za-z][A-Za-z0-9]*)\b((?:\"[^\"]*\"|'[^']*'|[^<>])*?)(/?)>"
+)
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _close_void_match(match: re.Match[str]) -> str:
+    """Self-close a void tag match, leaving every other tag unchanged."""
+    if match.group(1).lower() not in _VOID_ELEMENTS or match.group(3):
+        return match.group(0)
+    return "<{}{}/>".format(match.group(1), match.group(2))
+
+
+def _close_void_html_tags(text: str) -> str:
+    """Self-close raw HTML void tags so the rest of the markdown still renders
+
+    ``QTextDocument.setMarkdown`` accepts inline HTML, but its HTML parser
+    follows an unclosed void tag by consuming the remaining document as that
+    tag's content. A single ``<br>`` or ``<img ...>`` therefore hides every
+    line below it. Writing ``<br/>`` keeps the tag's effect and lets the
+    parser continue with the following markdown.
+
+    Fenced code blocks and inline code spans are left untouched: a ``<br>``
+    written as an example is meant to be displayed literally.
+    """
+    result: list[str] = []
+    fence_marker = ""
+    for line in text.splitlines(keepends=True):
+        fence = _FENCE_RE.match(line)
+        if fence is not None:
+            marker = fence.group(1)[0]
+            if not fence_marker:
+                fence_marker = marker
+            elif marker == fence_marker:
+                fence_marker = ""
+            result.append(line)
+            continue
+        if fence_marker:
+            result.append(line)
+            continue
+        # Split on backtick runs and toggle at each one, so only text outside
+        # an inline code span is rewritten.
+        parts = re.split(r"(`+)", line)
+        in_code = False
+        for index, part in enumerate(parts):
+            if part.startswith("`"):
+                in_code = not in_code
+            elif not in_code:
+                part = _VOID_TAG_RE.sub(_close_void_match, part)
+            parts[index] = part
+        result.append("".join(parts))
+    return "".join(result)
+
+
+def _document_base_url(file_path: str) -> qt.QUrl:
+    """Base URL used to resolve relative links and images in a markdown file
+
+    The URL must end in a separator: Qt treats a base URL without one as a
+    file and replaces its last path component when resolving a relative URL,
+    which would send ``logo.png`` to the parent directory.
+    """
+    document_dir = os.path.dirname(file_path) or "."
+    return qt.QUrl.fromLocalFile(os.path.abspath(document_dir) + os.sep)
+
+
+def _heading_slug(line: str) -> str:
+    """GitHub-style anchor slug for a heading's text
+
+    Qt's markdown renderer gives headings a ``headingLevel`` but emits no
+    anchor names, so ``[link](#slug)`` has to be resolved by comparing slugs.
+    """
+    text = re.sub(r"^\s*#{1,6}\s*", "", line)
+    text = re.sub(r"#+\s*$", "", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"[^\w\s-]", "", text.lower())
+    return re.sub(r"[-\s]+", "-", text).strip("-")
 
 
 class MarkdownViewer(qt.QTextBrowser):
@@ -65,13 +149,15 @@ class MarkdownViewer(qt.QTextBrowser):
         # Raw text line to show on the first load, if any
         self._initial_line = line
 
-        self.current_icon = functions.create_icon("tango_icons/markdown.png")
+        self.current_icon = functions.create_icon(
+            "language_icons/markdown-original.svg"
+        )
         self.internals = components.internals.Internals(parent=self, tab_widget=parent)
         self.internals.update_icon(self)
 
-        # Watch state (only remove what we added)
-        self._added_watch = False
-        self._reload_timer: Optional[qt.QTimer] = None
+        # True while this viewer holds a path-watcher reference on its file
+        # (given back in 'shutdown').
+        self._added_watch: bool = False
 
         # Store the modification time for change detection
         modification_time: Optional[float] = None
@@ -88,10 +174,9 @@ class MarkdownViewer(qt.QTextBrowser):
         # External links via the system browser; internal links via Ex.Co.
         self.setOpenExternalLinks(False)
         self.setOpenLinks(False)
-        # Resolve relative image/link paths against the document directory
-        document_dir = os.path.dirname(self.save_path) or "."
+        # Resolve relative image/link paths against the document directory.
         self.document().setBaseUrl(  # type: ignore[union-attr]
-            qt.QUrl.fromLocalFile(document_dir)
+            _document_base_url(self.save_path)
         )
         # Theme styling
         self.set_theme(settings.get_theme())
@@ -102,21 +187,22 @@ class MarkdownViewer(qt.QTextBrowser):
         # Link handling
         self.anchorClicked.connect(self._anchor_clicked)
 
-        # Auto-reload via the shared file system watcher
-        self.main_form.tools.path_watcher.file_changed.connect(self._on_file_event)
-        if not self._file_is_monitored(self.save_path):
-            self.main_form.tools.pathwatcher_add(self.save_path)
-            self._added_watch = True
+        # Auto-reload via the shared file system watcher. 'Tools' reloads
+        # every tab showing a changed file through its 'reload_from_disk'
+        # (and the mtime poll covers missed events), so the viewer only takes
+        # a watch reference on its file.
+        #
+        # It used to connect to 'path_watcher.file_changed' itself as well,
+        # with its own 200 ms timer, so every change rendered the document
+        # twice. And it only added the watch when nobody watched the file
+        # yet; closing the editor that had added it then switched the watch
+        # off under the viewer, and a viewer opened first switched it off
+        # under the editor when it closed. References are counted now, so
+        # every owner adds and removes exactly once.
+        self._added_watch = bool(self.main_form.tools.pathwatcher_add(self.save_path))
 
         # Show the file
         self.reload_from_disk()
-
-    def _file_is_monitored(self, file_path: str) -> bool:
-        normalized = functions.normalize_path(file_path)
-        for monitored in self.main_form.tools.path_watcher.get_monitored_files():
-            if functions.normalize_path(monitored) == normalized:
-                return True
-        return False
 
     def set_theme(self, theme: dict) -> None:
         color = theme["fonts"]["default"]["color"]
@@ -180,10 +266,51 @@ class MarkdownViewer(qt.QTextBrowser):
         url_string = url.toString()
         if url.isLocalFile() or url_string.startswith("file://"):
             file_path = url.toLocalFile()
+            normalized_target = functions.normalize_path(file_path)
+            document_directory = os.path.dirname(self.save_path) or "."
+            is_same_document = normalized_target == functions.normalize_path(
+                self.save_path
+            )
+            # A fragment-only link ('[x](#heading)') reaches this slot resolved
+            # against the document's base URL, which is its *directory*
+            # (see '_document_base_url'): 'file:///dir/#heading'. Treat that as
+            # a link into this document too. Before, only 'file.md#heading'
+            # was recognised, so the plain form fell through to
+            # 'functions.open_url' and opened the user's web browser on the
+            # directory instead of scrolling.
+            is_document_fragment = bool(url.fragment()) and (
+                normalized_target == functions.normalize_path(document_directory)
+            )
+            if is_same_document or is_document_fragment:
+                # A fragment link into this document must not open a second
+                # copy of it. Qt emits no anchors for markdown headings, so
+                # match the fragment against the rendered heading blocks.
+                # An unmatched fragment leaves the view where it is.
+                fragment = url.fragment()
+                if fragment and self._scroll_to_heading(fragment):
+                    return
+                return
             if os.path.isfile(file_path):
                 self.main_form.open_file(file_path)
                 return
         functions.open_url(url_string)
+
+    def _scroll_to_heading(self, slug: str) -> bool:
+        """Scroll to the rendered heading whose text matches *slug*
+
+        Match the rendered blocks rather than source lines: Qt gives headings
+        a real ``headingLevel`` but emits no anchor names, so this is both
+        exact and independent of how many words the heading has.
+        """
+        document: qt.QTextDocument = self.document()  # type: ignore[assignment]
+        for number in range(document.blockCount()):
+            block = document.findBlockByNumber(number)
+            if (
+                block.blockFormat().headingLevel()
+                and _heading_slug(block.text()) == slug
+            ):
+                return self._scroll_to_block(number)
+        return False
 
     """
     Reloading
@@ -194,9 +321,11 @@ class MarkdownViewer(qt.QTextBrowser):
             scroll_bar: qt.QScrollBar = self.verticalScrollBar()  # type: ignore[assignment]
             scroll_position = scroll_bar.value()
             first_load = self._first_load
-            text = functions.read_file_to_string(self.save_path)
+            text = functions.read_file_to_string(self.save_path) or ""
             self.setText("")
-            self.document().setMarkdown(text)  # type: ignore[union-attr]
+            self.document().setMarkdown(  # type: ignore[union-attr]
+                _close_void_html_tags(text)
+            )
             if first_load:
                 # setMarkdown leaves the cursor at the very end of the
                 # document, and Qt issues an ensureCursorVisible() as soon as
@@ -219,26 +348,6 @@ class MarkdownViewer(qt.QTextBrowser):
                     self.save_path, traceback.format_exc()
                 )
             )
-
-    def _on_file_event(
-        self,
-        event_type: object,
-        source: str,
-        destination: Optional[str],
-        modification_time: Optional[float],
-    ) -> None:
-        if functions.normalize_path(source) != functions.normalize_path(self.save_path):
-            return
-        if event_type not in (
-            components.pathwatcher.FileEvent.MODIFIED,
-            components.pathwatcher.FileEvent.CREATED,
-        ):
-            return
-        if self._reload_timer is None:
-            self._reload_timer = qt.QTimer(self)
-            self._reload_timer.setSingleShot(True)
-            self._reload_timer.timeout.connect(self.reload_from_disk)
-        self._reload_timer.start(200)
 
     """
     Positioning
@@ -395,7 +504,8 @@ class MarkdownViewer(qt.QTextBrowser):
         occurs several times cannot drag the view to an earlier occurrence.
         """
         document: qt.QTextDocument = self.document()  # type: ignore[assignment]
-        source_lines = functions.read_file_to_string(self.save_path).split("\n")
+        text = functions.read_file_to_string(self.save_path) or ""
+        source_lines = text.split("\n")
         if not source_lines:
             return -1
         target = min(max(line_number - 1, 0), len(source_lines) - 1)
@@ -484,6 +594,10 @@ class MarkdownViewer(qt.QTextBrowser):
             block_number = self._proportional_block(line_number)
         if block_number < 0:
             return False
+        return self._scroll_to_block(block_number)
+
+    def _scroll_to_block(self, block_number: int) -> bool:
+        """Place a rendered block flush with the top of the view"""
         document: qt.QTextDocument = self.document()  # type: ignore[assignment]
         block = document.findBlockByNumber(block_number)
         if not block.isValid():
@@ -505,7 +619,7 @@ class MarkdownViewer(qt.QTextBrowser):
         try:
             import components.markdownhtml
 
-            text = functions.read_file_to_string(self.save_path)
+            text = functions.read_file_to_string(self.save_path) or ""
             html_text = components.markdownhtml.render(text, title=self.name)
             html_text = components.markdownhtml.absolutize_links(
                 html_text, os.path.dirname(self.save_path)
@@ -519,20 +633,15 @@ class MarkdownViewer(qt.QTextBrowser):
             if data.on_windows:
                 os.startfile(html_path)
             else:
-                subprocess.call(["xdg-open", html_path])
+                # Popen, not call: xdg-open can stay attached to its child and
+                # a blocking call would freeze the GUI until the browser exits.
+                subprocess.Popen(["xdg-open", html_path])
         except Exception:
             self.main_form.display.repl_display_error(
                 "Error rendering Markdown preview!\n{}".format(traceback.format_exc())
             )
 
     def shutdown(self) -> None:
-        try:
-            self.main_form.tools.path_watcher.file_changed.disconnect(
-                self._on_file_event
-            )
-        except Exception:
-            pass
-        if self._reload_timer is not None:
-            self._reload_timer.stop()
         if self._added_watch:
+            self._added_watch = False
             self.main_form.tools.pathwatcher_remove(self.save_path)

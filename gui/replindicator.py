@@ -23,8 +23,8 @@ from gui.menu import *
 
 class ReplIndicator(qt.QLabel):
     ICONS: dict[constants.ReplLanguage, str] = {
-        constants.ReplLanguage.Python: "language_icons/logo_python.png",
-        constants.ReplLanguage.Hy: "language_icons/logo_hy_cuddles.png",
+        constants.ReplLanguage.Python: "language_icons/python-original.svg",
+        constants.ReplLanguage.Hy: "language_icons/hy-cuddles.svg",
     }
     TOOLTIPS: dict[constants.ReplLanguage, str] = {
         constants.ReplLanguage.Python: "Python programming language",

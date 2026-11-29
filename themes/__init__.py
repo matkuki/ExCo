@@ -6,7 +6,6 @@ For more information check the 'LICENSE.txt' file.
 For complete license information of the dependencies, check the 'additional_licenses' directory.
 """
 
-import functools
 import os
 import time
 import traceback
@@ -24,10 +23,13 @@ def get_all() -> list[dict[str, Any]]:
             try:
                 theme = get(item)
                 theme_files.append(theme)
-            except:
+            except Exception:
                 traceback.print_exc()
                 print("[Themes] Invalid theme file:", item)
     return theme_files
+
+
+__validated_themes: set[tuple[str, int]] = set()
 
 
 def get(theme_name: str) -> dict[str, Any]:
@@ -42,7 +44,16 @@ def get(theme_name: str) -> dict[str, Any]:
     except Exception as ex:
         print("[Themes] Cannot parse '{}' theme file!".format(file_name))
         raise ex
-    __check(theme)
+    # Validation is the expensive part (a recursive walk of ~2000 fields) and
+    # is repeated for every call; skip it for a file already validated unchanged.
+    try:
+        stamp: tuple[str, int] | None = (file_path, os.stat(file_path).st_mtime_ns)
+    except OSError:
+        stamp = None
+    if stamp is None or stamp not in __validated_themes:
+        __check(theme)
+        if stamp is not None:
+            __validated_themes.add(stamp)
     return theme
 
 
@@ -54,27 +65,37 @@ def __get_theme_directory() -> str:
     return theme_path
 
 
+def __is_valid_color(color_string: Any) -> bool:
+    """
+    True if 'color_string' is a string Qt parses into a valid colour.
+
+    'QColor(text)' never raises for bad input; it builds an *invalid* colour.
+    The checks below used to rely on an exception, so every colour string
+    passed validation, "not-a-colour" included. 'isValid()' is the real test.
+    """
+    return isinstance(color_string, str) and qt.QColor(color_string).isValid()
+
+
 def __check_color(field: str, color_string: str, prior_keys: tuple[str, ...]) -> None:
-    try:
-        qt.QColor(color_string)
-    except Exception as ex:
-        print(
+    if not __is_valid_color(color_string):
+        raise Exception(
             "[Themes] Color error: {} / '{}'!".format(
                 "->".join(prior_keys + (field,)), color_string
             )
         )
-        raise ex
 
 
 def __check_color_list(
     field: str, color_list: list[str], prior_keys: tuple[str, ...]
 ) -> None:
-    try:
-        for color_string in color_list:
-            qt.QColor(color_string)
-    except Exception as ex:
-        print("[Themes] Color list error: {}!".format("->".join(prior_keys + (field,))))
-        raise ex
+    if not isinstance(color_list, list) or not all(
+        __is_valid_color(color_string) for color_string in color_list
+    ):
+        raise Exception(
+            "[Themes] Color list error: {} / '{}'!".format(
+                "->".join(prior_keys + (field,)), color_list
+            )
+        )
 
 
 def __check_string(field: str, string: str, prior_keys: tuple[str, ...]) -> None:
@@ -100,42 +121,59 @@ def __check_fields(
     dictionary: dict[str, Any],
     prior_keys: tuple[str, ...] = (),
 ) -> None:
+    """
+    Validate 'dictionary' (one level of a theme) against 'schema' (the
+    matching level of the schema in '__check'), then recurse into nested
+    levels. Raises on the first problem found:
+        - a key the schema does not know ("Unknown schema key");
+        - a key the schema requires but the theme lacks ("Key is missing");
+        - a nested object where the schema expects a value, or the reverse;
+        - a value its schema checker rejects (colour, string, bool, ...);
+        - an integer that differs from the schema's fixed integer.
+
+    The old version walked only the keys *present* in the theme, so a
+    missing key was never detected. Its "Key is missing" message actually
+    fired for *unknown* keys. A user theme without, say, a font entry passed
+    validation, and a lexer's 'set_theme' later failed with "Lexer ... has
+    missing themes!". The old version also printed debug dumps of the key,
+    value and schema before re-raising; the exception message already names
+    the offending key path.
+    """
+
+    def key_path(key: str) -> str:
+        return "->".join(prior_keys + (key,))
+
+    # Keys the theme has but the schema does not know
     for k, v in dictionary.items():
-        try:
-            nested_schema_item = functools.reduce(
-                lambda seq, key: seq[key], prior_keys, schema
-            )
-        except:
+        if k not in schema:
             raise Exception(
-                "[Themes] Unknown schema key: {} / '{}'!".format(
-                    "->".join(prior_keys + (k,)), v
-                )
+                "[Themes] Unknown schema key: {} / '{}'!".format(key_path(k), v)
             )
-        if isinstance(v, dict):
-            __check_fields(schema, v, (*prior_keys, k))
-        elif isinstance(v, int) and not isinstance(v, bool):
-            if dictionary[k] != nested_schema_item[k]:
+    # Keys the schema requires but the theme lacks
+    for k in schema:
+        if k not in dictionary:
+            raise Exception("[Themes] Key is missing: {}!".format(key_path(k)))
+    # Validate every value against its schema entry
+    for k, v in dictionary.items():
+        schema_item = schema[k]
+        if isinstance(schema_item, dict):
+            if not isinstance(v, dict):
                 raise Exception(
-                    "[Themes] Integer error: {} / '{}'!".format(
-                        "->".join(prior_keys + (k,)), v
-                    )
+                    "[Themes] Expected an object: {} / '{}'!".format(key_path(k), v)
+                )
+            __check_fields(schema_item, v, (*prior_keys, k))
+        elif isinstance(v, dict):
+            raise Exception(
+                "[Themes] Unexpected object: {} / '{}'!".format(key_path(k), v)
+            )
+        elif isinstance(schema_item, int) and not isinstance(schema_item, bool):
+            # A fixed integer in the schema: the theme must use exactly it
+            if v != schema_item:
+                raise Exception(
+                    "[Themes] Integer error: {} / '{}'!".format(key_path(k), v)
                 )
         else:
-            try:
-                if k not in nested_schema_item:
-                    raise Exception(
-                        "[Themes] Key is missing: {}!".format(
-                            "->".join(prior_keys + (k,)),
-                        )
-                    )
-                func = nested_schema_item[k]
-                func(k, v, prior_keys)
-            except Exception as ex:
-                print("key:", k)
-                print("value:", v)
-                print("prior-keys:", prior_keys)
-                print("nested_schema_item:", nested_schema_item)
-                raise ex
+            schema_item(k, v, prior_keys)
 
 
 def __check(theme_data: dict[str, Any]) -> None:
@@ -957,6 +995,16 @@ def __check(theme_data: dict[str, Any]) -> None:
                 "background": __check_color,
             },
             "identifier": {
+                "color": __check_color,
+                "bold": __check_bool,
+                "background": __check_color,
+            },
+            # Used by the built-in CoffeeScript lexer (style 25,
+            # 'InstanceProperty', e.g. '@name'). No theme defined it, so
+            # creating that lexer always raised "Lexer 'CoffeeScript' has
+            # missing themes!". The bundled themes give it the same colours as
+            # 'identifier'.
+            "instanceproperty": {
                 "color": __check_color,
                 "bold": __check_bool,
                 "background": __check_color,
@@ -2356,6 +2404,7 @@ def __check(theme_data: dict[str, Any]) -> None:
             "deleted": __check_color,
             "untracked": __check_color,
             "ignored": __check_color,
+            "link": __check_color,
         },
         "yesnodialog-background": __check_color,
         "yesnodialog-edge": __check_color,

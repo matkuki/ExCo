@@ -58,12 +58,13 @@ class ThemeIndicator(qt.QLabel):
             )
 
         if self.theme_menu is not None:
-            # Clear the menu actions from memory
+            # Free the old menu. It is a child of this indicator, so merely
+            # replacing the attribute kept every previous menu (and its
+            # actions) alive; each rebuild leaked one. Its actions are its
+            # children and go with it.
             self.theme_menu.clear()
-            for action in self.theme_menu.actions():
-                self.theme_menu.removeAction(action)
-                action.setParent(None)
-                action.deleteLater()
+            self.theme_menu.setParent(None)
+            self.theme_menu.deleteLater()
         self.theme_menu = Menu(self)
         # Add the description label
         action_theme = qt.QAction("Select theme:", self.theme_menu)

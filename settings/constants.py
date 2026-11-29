@@ -348,6 +348,10 @@ default_settings: dict[str, Any] = {
     "standard_button_size": 50,
     "default_drop_ratio": 50,  # Split share (percent) granted to a pane dropped via the dock overlay
     "restore_last_session": True,
+    # Bring the "REPL MESSAGES" (Message Log) tab to the front whenever a
+    # message is added to it. When False the message is still appended (and
+    # the log scrolls to it), but the tab you are working in stays in front.
+    "focus_message_log_on_update": True,
     "theme": "Air",
     "custom_menu_scale": None,  # Custom MenuBar scale factor
     "custom_menu_font": None,  # Custom MenuBar scale font

@@ -63,7 +63,6 @@ class View:
     vertical_width_2 = 1 / 3
     horizontal_width_1 = 2 / 3
     horizontal_width_2 = 1 / 3
-    main_relation = 55
     # Overlay helper widget that will be displayed on top of the main groupbox
     function_wheel_overlay = None
     # Last executed functions text on the function wheel
@@ -82,9 +81,15 @@ class View:
         # the form layout to refresh it
         self.repl_state = None
 
-    def layout_init(self, show_overlay: bool = False) -> None:
+    def layout_init(
+        self, show_overlay: bool = False, build_default_layout: bool = True
+    ) -> None:
         """
-        Create the basic layout
+        Create the basic layout.
+
+        With 'build_default_layout' False the default tab layout is not
+        built: the caller is about to restore a saved one, which would only
+        tear the default down again.
         """
         # Create QSplitters
         main_splitter = qt.QSplitter(qt.Qt.Orientation.Vertical)
@@ -136,7 +141,8 @@ class View:
             self._parent.settings.gui_manipulator.__del__()
             self._parent.settings.gui_manipulator = None
 
-        self.layout_restore(settings.constants.default_layout)
+        if build_default_layout:
+            self.layout_restore(settings.constants.default_layout)
         self.check_all_close_buttons()
 
         functions.process_events()
@@ -170,7 +176,12 @@ class View:
             else:
                 # Clear the cursor position
                 self._parent.display.update_cursor_position()
-        except:
+        except Exception:
+            # An empty window has no current tab (the normal reason to get
+            # here). With a tab present the failure is a real bug that used to
+            # be reported as "Empty window ... focused!": log it.
+            if window.currentWidget() is not None:
+                traceback.print_exc()
             window.setFocus()
             self._parent.display.write_to_statusbar(
                 "Empty window '" + window.name + "' focused!", 1000
@@ -201,6 +212,34 @@ class View:
         # Reinitialize the groupbox that holds the REPL
         self._parent.repl_box.set_repl(_type, self._parent.repl.get_language())
         self._parent.main_splitter.setSizes([10, 1])
+
+    def refresh_main_splitter(self) -> None:
+        """
+        Re-fit the editor/REPL split after the REPL input changed its size,
+        e.g. after Ctrl+mouse-wheel zoomed the REPL line edit's font.
+
+        'ReplLineEdit.increase_text_size' / 'decrease_text_size' have always
+        called this method, but it did not exist, so every Ctrl+wheel over the
+        REPL input raised AttributeError. It applies the same split as
+        'set_repl_type' ('setSizes([10, 1])'): QSplitter clamps the REPL pane
+        to its minimum size hint, so the pane grows or shrinks with the font.
+
+        The split is applied on the next event-loop turn. The line edit's new
+        size hint reaches the REPL box's layout only after the font change has
+        been processed, and applying the split straight away would fit the
+        pane to the old font height.
+        """
+        splitter: Any = self._parent.main_splitter
+        if splitter is None:
+            return
+
+        def apply_split() -> None:
+            # The window may have been torn down before the timer fired.
+            if qt.sip.isdeleted(splitter):
+                return
+            splitter.setSizes([10, 1])
+
+        qt.QTimer.singleShot(0, apply_split)
 
     def toggle_window_size(self) -> None:
         """
@@ -885,7 +924,7 @@ QSplitter::handle {{
                 if settings.get("restore_last_session"):
                     # Proxy exposed dynamically by the settings facade
                     settings.save_last_layout(layout)
-            except:
+            except Exception:
                 self._parent.display.repl_display_error(traceback.format_exc())
 
         if _async:

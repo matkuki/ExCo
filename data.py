@@ -39,7 +39,7 @@ These are the DEFAULT values, override them in the user
 configuration file!
 --------------------------------------------------------
 """
-application_version = "7.17.48"
+application_version: str = "7.17.57"
 # Global variables
 command_line_options: argparse.Namespace | None = None
 debug_mode: bool = False
@@ -54,19 +54,43 @@ application_directory: str = file_directory.replace("\\", "/")
 home_directory: str
 try:
     home_directory = os.path.realpath(str(pathlib.Path.home())).replace("\\", "/")
-except:
+except Exception:
     home_directory = os.path.expanduser("~")
 # Global string with the resources directory
 resources_directory: str = os.path.join(application_directory, "resources").replace(
     "\\", "/"
 )
-# Global settings directory
-settings_directory: str = os.path.join(home_directory, ".exco").replace("\\", "/")
+# Global settings directory: '~/.exco' by default.
+# The EXCO_SETTINGS_DIRECTORY environment variable points it somewhere else.
+# Importing 'settings' immediately creates the settings manipulator, which
+# reads (and can rewrite) 'exco.mk3.ini' in this directory, so without an
+# override every test that imports 'settings' touched the user's real
+# '~/.exco'. 'utilities/run_all_tests.py' sets the variable to a throwaway
+# directory for each run; it can also be used to start Ex.Co. with a
+# separate settings profile.
+settings_directory: str = os.path.abspath(
+    os.environ.get("EXCO_SETTINGS_DIRECTORY") or os.path.join(home_directory, ".exco")
+).replace("\\", "/")
 # Fonts directory
 fonts_directory: str = os.path.join(resources_directory, "fonts/").replace("\\", "/")
+
+
 # Global string variable for the current platform name ("Windows", "Linux", ...),
 # and a flag if running on the Raspberry PI
-platform: str = platform_module.system()
+def _detect_platform() -> str:
+    """Platform name ("Windows", "Linux", "Darwin", ...).
+
+    'platform.system()' runs a WMI query on Python 3.14 (~25 ms at startup),
+    so the common cases are mapped from 'sys.platform' instead.
+    """
+    known: dict[str, str] = {"win32": "Windows", "linux": "Linux", "darwin": "Darwin"}
+    name: str | None = known.get(sys.platform)
+    if name is not None:
+        return name
+    return platform_module.system()
+
+
+platform: str = _detect_platform()
 on_windows: bool = platform == "Windows"
 on_linux: bool = platform == "Linux"
 on_rpi: bool = False

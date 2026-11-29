@@ -37,11 +37,17 @@ class Sessions:
 
     # Class varibles
     _parent: "MainWindow"
+    # Actions and group menus 'update_menu' created for the Sessions menu.
+    # They are parented to the main window / menubar, not to the Sessions
+    # menu, so 'QMenu.clear()' does not delete them; without this list every
+    # rebuild (on each session add/remove) leaked all of them.
+    _dynamic_menu_objects: list[qt.QObject]
 
     def __init__(self, parent: "MainWindow") -> None:
         """Initialization of the Sessions object instance"""
         # Get the reference to the MainWindow parent object instance
         self._parent = parent
+        self._dynamic_menu_objects = []
 
     def add(self, session_name: str, session_group_chain: Optional[List[str]] = None) -> Optional[bool]:
         """Add the current opened documents in the main and upper window"""
@@ -110,7 +116,7 @@ class Sessions:
                 self._parent.display.write_to_statusbar("No documents to store!", 1500)
                 # Return error
                 return False
-        except:
+        except Exception:
             self._parent.display.repl_display_error(traceback.format_exc())
             message = "An error occurred while storing the session!"
             self._parent.display.repl_display_error(message)
@@ -139,7 +145,14 @@ class Sessions:
             )
             reply = RestoreSessionDialog.question(message)
             if reply == constants.DialogResult.SaveAndRestore.value:
-                self.file_save_all()
+                # 'file_save_all' lives on the MainWindow, not on this helper:
+                # calling it on 'self' raised AttributeError, so "Save and
+                # Restore" crashed instead of saving. It returns False when a
+                # document could not be saved; stop then, like 'closeEvent'
+                # does, rather than go on to close tabs that still hold
+                # unsaved changes.
+                if self._parent.file_save_all() is False:
+                    return
             elif reply == constants.DialogResult.Cancel.value:
                 return
         # Clear all documents from the main and upper window
@@ -160,7 +173,10 @@ class Sessions:
             )
             reply = RestoreSessionDialog.question(message)
             if reply == constants.DialogResult.SaveAndRestore.value:
-                self.file_save_all()
+                # Same as in 'restore': save through the MainWindow and abort
+                # if any document failed to save.
+                if self._parent.file_save_all() is False:
+                    return
             elif reply == constants.DialogResult.Cancel.value:
                 return
         # Clear all documents from the main and upper window
@@ -242,11 +258,17 @@ class Sessions:
             name = item[0]
             return name.lower()
 
-        # Clear the sessions list
+        # Clear the sessions list, then free what the previous build created
+        # (deleting after clear() so no menu still shows the objects)
         self._parent.sessions_menu.clear()
+        for stale in self._dynamic_menu_objects:
+            if not qt.sip.isdeleted(stale):
+                stale.deleteLater()
+        self._dynamic_menu_objects = []
         # First add the Ex.Co. session (all Ex.Co. source files)
         session_name = "Ex.Co. source files"
         exco_session_action = qt.QAction(session_name, self._parent)
+        self._dynamic_menu_objects.append(exco_session_action)
         exco_session_action.setStatusTip("Open all Ex.Co. source files")
         exco_session_method = self.exco_restore
         exco_session_action.setIcon(functions.create_icon("exco-icon.png"))
@@ -261,6 +283,7 @@ class Sessions:
             if create_menu:
                 folder_name = in_group["name"].replace("&", "&&")
                 new_group_menu = Menu(folder_name, self._parent.menubar)
+                self._dynamic_menu_objects.append(new_group_menu)
                 in_menu.addMenu(new_group_menu)
                 new_group_menu.setIcon(functions.create_icon("tango_icons/folder.png"))
             else:

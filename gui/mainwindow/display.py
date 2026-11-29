@@ -146,6 +146,10 @@ class Display:
     def repl_suppress(self) -> None:
         self.__repl_suppressed = True
 
+    def repl_discard_cached(self) -> None:
+        """Drop the messages cached while suppressed, without displaying them."""
+        self.__repl_cache = []
+
     def repl_unsuppress(self) -> None:
         self.__repl_suppressed = False
         for items in self.__repl_cache:
@@ -304,8 +308,11 @@ class Display:
             return
         if qt.sip.isdeleted(rmt._parent):
             return
-        # Bring the REPL tab to the front
-        if focus_repl_messages == True:
+        # Bring the REPL tab to the front, unless the user turned off
+        # "Focus Message Log window on update" in the settings GUI. The
+        # per-call 'focus_repl_messages' flag can still veto the focus for a
+        # single message; the setting decides for all the others.
+        if focus_repl_messages == True and settings.get("focus_message_log_on_update"):
 
             def focus_repl() -> None:
                 if qt.sip.isdeleted(rmt):
@@ -466,21 +473,25 @@ class Display:
             # Get all the file information
             try:
                 icons = {
-                    "C": functions.create_icon("language_icons/logo_c.png"),
-                    "C++": functions.create_icon("language_icons/logo_cpp.png"),
-                    "D": functions.create_icon("language_icons/logo_d.png"),
-                    "PASCAL": functions.create_icon("language_icons/logo_pascal.png"),
-                    "PHP": functions.create_icon("language_icons/logo_php.png"),
-                    "JAVASCRIPT": functions.create_icon("language_icons/logo_javascript.png"),
+                    "C": functions.create_icon("language_icons/c-original.svg"),
+                    "C++": functions.create_icon(
+                        "language_icons/cplusplus-original.svg"
+                    ),
+                    "D": functions.create_icon("language_icons/d-material.svg"),
+                    "PASCAL": functions.create_icon(
+                        "language_icons/pascal-file-icons.svg"
+                    ),
+                    "PHP": functions.create_icon("language_icons/php-original.svg"),
+                    "JAVASCRIPT": functions.create_icon("language_icons/javascript-original.svg"),
                     "ASSEMBLY": functions.create_icon("various/node_unknown.png"),
                     "MAKEFILE": functions.create_icon("various/node_unknown.png"),
-                    "HTML": functions.create_icon("language_icons/logo_html.png"),
+                    "HTML": functions.create_icon("language_icons/html5-original.svg"),
                 }
                 result = functions.get_node_tree_with_ctags(
                     custom_editor.text(),
                     parser,
                 )
-            except:
+            except Exception:
                 parent.display.repl_display_error(traceback.format_exc())
                 return
             # Display the information in the tree tab
@@ -545,7 +556,7 @@ class Display:
             try:
                 document_tab._parent.setCurrentWidget(document_tab)
                 document_tab.goto_line(goto_line_number)
-            except:
+            except Exception:
                 return
 
         # Define a name for the NODE tab
@@ -655,38 +666,57 @@ class Display:
         # Display all found files
         self._parent.display.repl_display_message("Found {:d} files:".format(len(file_list)))
 
-        # Use scintilla HOTSPOTS to create clickable file links
-        # Create the function and connect the hotspot release signal to it
-        def hotspot_release(position: int, modifiers: int) -> None:
-            # Get the line and index at where the hotspot was clicked
-            line, index = self._parent.repl_messages_tab.lineIndexFromPosition(position)
-            file = (
-                re.search(r".*\((.*)\)", self._parent.repl_messages_tab.text(line))
-                .group(1)
-                .replace("\n", "")
+        # Use scintilla HOTSPOTS to create clickable file links.
+        # The REPL MESSAGES tab lives for the whole session, so its hotspot
+        # handler is connected once per tab instance (see
+        # '__found_file_hotspot_release'). A closure used to be connected on
+        # *every* call and never disconnected, so after N searches one click
+        # ran N handlers: the file opened N times.
+        repl_messages_tab: Any = self._parent.repl_messages_tab
+        if not getattr(repl_messages_tab, "_found_files_hotspot_connected", False):
+            repl_messages_tab.SCN_HOTSPOTRELEASECLICK.connect(
+                self.__found_file_hotspot_release
             )
-            # Open the files
-            self._parent.open_file(file, self._parent.get_largest_window())
-            # Because open_file updates the new CWD in the REPL MESSAGES,
-            # it is needed to set the cursor back to where the hotspot was clicked
-            self._parent.repl_messages_tab.setCursorPosition(line, index)
-
-        self._parent.repl_messages_tab.SCN_HOTSPOTRELEASECLICK.connect(hotspot_release)
+            repl_messages_tab._found_files_hotspot_connected = True
         # Get the start position
-        pos = self._parent.repl_messages_tab.getCursorPosition()
-        hotspot_start = self._parent.repl_messages_tab.positionFromLineIndex(pos[0], pos[1])
+        pos = repl_messages_tab.getCursorPosition()
+        hotspot_start = repl_messages_tab.positionFromLineIndex(pos[0], pos[1])
         # self.display.repl_display_message("\n".join(found_files))
         self._parent.display.repl_display_message("\n".join(display_file_info))
         # Get the end position
-        pos = self._parent.repl_messages_tab.getCursorPosition()
-        hotspot_end = self._parent.repl_messages_tab.positionFromLineIndex(pos[0], pos[1])
-        # Style the hotspot on the node tab
-        self._parent.repl_messages_tab.hotspots.style(
-            self._parent.repl_messages_tab,
+        pos = repl_messages_tab.getCursorPosition()
+        hotspot_end = repl_messages_tab.positionFromLineIndex(pos[0], pos[1])
+        # Style the hotspot over the file list. 'hotspots.style' takes a
+        # *length*, not an end position. Passing 'hotspot_end' (an absolute
+        # document position) made the clickable styling run far past the
+        # file list, over later REPL output.
+        repl_messages_tab.hotspots.style(
+            repl_messages_tab,
             hotspot_start,
-            hotspot_end,
+            hotspot_end - hotspot_start,
             color=0xFF0000,
         )
+
+    def __found_file_hotspot_release(self, position: int, modifiers: int) -> None:
+        """
+        Open the file whose "name (path)" line in the REPL MESSAGES tab was
+        clicked (see 'show_found_files_in_document').
+
+        Only lines in that format are acted on. Any other line is ignored: the
+        old handler called '.group(1)' on a failed 're.search' and raised.
+        """
+        repl_messages_tab: Any = self._parent.repl_messages_tab
+        # Get the line and index at where the hotspot was clicked
+        line, index = repl_messages_tab.lineIndexFromPosition(position)
+        match = re.search(r".*\((.*)\)", repl_messages_tab.text(line))
+        if match is None:
+            return
+        file = match.group(1).replace("\n", "")
+        # Open the files
+        self._parent.open_file(file, self._parent.get_largest_window())
+        # Because open_file updates the new CWD in the REPL MESSAGES,
+        # it is needed to set the cursor back to where the hotspot was clicked
+        repl_messages_tab.setCursorPosition(line, index)
 
     def show_directory_tree(self, directory: str) -> None:
         """
@@ -949,7 +979,7 @@ class Display:
             "Ada",
             None,
             "Change document lexer to: Ada",
-            "language_icons/logo_ada.png",
+            "language_icons/ada-file-icons.svg",
             create_lexer(lexers.Ada, "Ada"),
             lexers_menu,
         )
@@ -957,7 +987,7 @@ class Display:
             "AWK",
             None,
             "Change document lexer to: AWK",
-            "language_icons/logo_awk.png",
+            "language_icons/awk-original.svg",
             create_lexer(lexers.AWK, "AWK"),
             lexers_menu,
         )
@@ -965,7 +995,7 @@ class Display:
             "Bash",
             None,
             "Change document lexer to: Bash",
-            "language_icons/logo_bash.png",
+            "language_icons/bash-original.svg",
             create_lexer(lexers.Bash, "Bash"),
             lexers_menu,
         )
@@ -973,7 +1003,7 @@ class Display:
             "Batch",
             None,
             "Change document lexer to: Batch",
-            "language_icons/logo_batch.png",
+            "language_icons/batch-vscode-icons.svg",
             create_lexer(lexers.Batch, "Batch"),
             lexers_menu,
         )
@@ -981,7 +1011,7 @@ class Display:
             "CMake",
             None,
             "Change document lexer to: CMake",
-            "language_icons/logo_cmake.png",
+            "language_icons/cmake-original.svg",
             create_lexer(lexers.CMake, "CMake"),
             lexers_menu,
         )
@@ -989,7 +1019,7 @@ class Display:
             "C / C++",
             None,
             "Change document lexer to: C / C++",
-            "language_icons/logo_c_cpp.png",
+            "language_icons/cplusplus-original.svg",
             create_lexer(lexers.CPP, "C / C++"),
             lexers_menu,
         )
@@ -997,7 +1027,7 @@ class Display:
             "CSS",
             None,
             "Change document lexer to: CSS",
-            "language_icons/logo_css.png",
+            "language_icons/css-original.svg",
             create_lexer(lexers.CSS, "CSS"),
             lexers_menu,
         )
@@ -1005,7 +1035,7 @@ class Display:
             "D",
             None,
             "Change document lexer to: D",
-            "language_icons/logo_d.png",
+            "language_icons/d-material.svg",
             create_lexer(lexers.D, "D"),
             lexers_menu,
         )
@@ -1013,7 +1043,7 @@ class Display:
             "Fortran",
             None,
             "Change document lexer to: Fortran",
-            "language_icons/logo_fortran.png",
+            "language_icons/fortran-original.svg",
             create_lexer(lexers.Fortran, "Fortran"),
             lexers_menu,
         )
@@ -1021,7 +1051,7 @@ class Display:
             "HTML",
             None,
             "Change document lexer to: HTML",
-            "language_icons/logo_html.png",
+            "language_icons/html5-original.svg",
             create_lexer(lexers.HTML, "HTML"),
             lexers_menu,
         )
@@ -1029,7 +1059,7 @@ class Display:
             "Lua",
             None,
             "Change document lexer to: Lua",
-            "language_icons/logo_lua.png",
+            "language_icons/lua-original.svg",
             create_lexer(lexers.Lua, "Lua"),
             lexers_menu,
         )
@@ -1037,7 +1067,7 @@ class Display:
             "MakeFile",
             None,
             "Change document lexer to: MakeFile",
-            "language_icons/logo_makefile.png",
+            "language_icons/makefile-material.svg",
             create_lexer(lexers.Makefile, "MakeFile"),
             lexers_menu,
         )
@@ -1045,7 +1075,7 @@ class Display:
             "Matlab",
             None,
             "Change document lexer to: Matlab",
-            "language_icons/logo_matlab.png",
+            "language_icons/matlab-original.svg",
             create_lexer(lexers.Matlab, "Matlab"),
             lexers_menu,
         )
@@ -1053,7 +1083,7 @@ class Display:
             "Markdown",
             None,
             "Change document lexer to: Markdown",
-            "tango_icons/markdown.png",
+            "language_icons/markdown-original.svg",
             create_lexer(lexers.Markdown, "Markdown"),
             lexers_menu,
         )
@@ -1061,7 +1091,7 @@ class Display:
             "Nim",
             None,
             "Change document lexer to: Nim",
-            "language_icons/logo_nim.png",
+            "language_icons/nim-original.svg",
             create_lexer(lexers.Nim, "Nim"),
             lexers_menu,
         )
@@ -1069,7 +1099,7 @@ class Display:
             "Oberon / Modula",
             None,
             "Change document lexer to: Oberon / Modula",
-            "language_icons/logo_oberon.png",
+            "language_icons/oberon-file-icons.svg",
             create_lexer(lexers.Oberon, "Oberon / Modula"),
             lexers_menu,
         )
@@ -1077,7 +1107,7 @@ class Display:
             "Pascal",
             None,
             "Change document lexer to: Pascal",
-            "language_icons/logo_pascal.png",
+            "language_icons/pascal-file-icons.svg",
             create_lexer(lexers.Pascal, "Pascal"),
             lexers_menu,
         )
@@ -1085,7 +1115,7 @@ class Display:
             "Perl",
             None,
             "Change document lexer to: Perl",
-            "language_icons/logo_perl.png",
+            "language_icons/perl-original.svg",
             create_lexer(lexers.Perl, "Perl"),
             lexers_menu,
         )
@@ -1093,7 +1123,7 @@ class Display:
             "Python",
             None,
             "Change document lexer to: Python",
-            "language_icons/logo_python.png",
+            "language_icons/python-original.svg",
             create_lexer(lexers.Python, "Python"),
             lexers_menu,
         )
@@ -1101,7 +1131,7 @@ class Display:
             "Ruby",
             None,
             "Change document lexer to: Ruby",
-            "language_icons/logo_ruby.png",
+            "language_icons/ruby-original.svg",
             create_lexer(lexers.Ruby, "Ruby"),
             lexers_menu,
         )
@@ -1109,7 +1139,7 @@ class Display:
             "RouterOS",
             None,
             "Change document lexer to: RouterOS",
-            "language_icons/logo_routeros.png",
+            "language_icons/routeros-simple-icons.svg",
             create_lexer(lexers.RouterOS, "RouterOS"),
             lexers_menu,
         )
@@ -1117,7 +1147,7 @@ class Display:
             "Spice",
             None,
             "Change document lexer to: Spice",
-            "language_icons/logo_spice.png",
+            "feather/air-grey/help-circle.svg",
             create_lexer(lexers.Spice, "Spice"),
             lexers_menu,
         )
@@ -1125,7 +1155,7 @@ class Display:
             "SQL",
             None,
             "Change document lexer to: SQL",
-            "language_icons/logo_sql.png",
+            "language_icons/sql-vscode-icons.svg",
             create_lexer(lexers.SQL, "SQL"),
             lexers_menu,
         )
@@ -1133,7 +1163,7 @@ class Display:
             "TCL",
             None,
             "Change document lexer to: TCL",
-            "language_icons/logo_tcl.png",
+            "language_icons/tcl-file-icons.svg",
             create_lexer(lexers.TCL, "TCL"),
             lexers_menu,
         )
@@ -1141,7 +1171,7 @@ class Display:
             "TeX",
             None,
             "Change document lexer to: TeX",
-            "language_icons/logo_tex.png",
+            "language_icons/tex-original.svg",
             create_lexer(lexers.TeX, "TeX"),
             lexers_menu,
         )
@@ -1149,7 +1179,7 @@ class Display:
             "Verilog",
             None,
             "Change document lexer to: Verilog",
-            "language_icons/logo_verilog.png",
+            "language_icons/verilog-original.svg",
             create_lexer(lexers.Verilog, "Verilog"),
             lexers_menu,
         )
@@ -1157,7 +1187,7 @@ class Display:
             "VHDL",
             None,
             "Change document lexer to: VHDL",
-            "language_icons/logo_vhdl.png",
+            "language_icons/vhdl-file-icons.svg",
             create_lexer(lexers.VHDL, "VHDL"),
             lexers_menu,
         )
@@ -1165,7 +1195,7 @@ class Display:
             "XML",
             None,
             "Change document lexer to: XML",
-            "language_icons/logo_xml.png",
+            "language_icons/xml-original.svg",
             create_lexer(lexers.XML, "XML"),
             lexers_menu,
         )
@@ -1173,7 +1203,7 @@ class Display:
             "YAML",
             None,
             "Change document lexer to: YAML",
-            "language_icons/logo_yaml.png",
+            "language_icons/yaml-original.svg",
             create_lexer(lexers.YAML, "YAML"),
             lexers_menu,
         )
@@ -1181,7 +1211,7 @@ class Display:
             "Zig",
             None,
             "Change document lexer to: Zig",
-            "language_icons/logo_zig.png",
+            "language_icons/zig-original.svg",
             create_lexer(lexers.Zig, "Zig"),
             lexers_menu,
         )
@@ -1189,7 +1219,7 @@ class Display:
             "C#",
             None,
             "Change document lexer to: C#",
-            "language_icons/logo_csharp.png",
+            "language_icons/csharp-original.svg",
             create_lexer(lexers.CPP, "C#"),
             lexers_menu,
         )
@@ -1197,7 +1227,7 @@ class Display:
             "Java",
             None,
             "Change document lexer to: Java",
-            "language_icons/logo_java.png",
+            "language_icons/java-original.svg",
             create_lexer(lexers.Java, "Java"),
             lexers_menu,
         )
@@ -1205,7 +1235,7 @@ class Display:
             "JavaScript",
             None,
             "Change document lexer to: JavaScript",
-            "language_icons/logo_javascript.png",
+            "language_icons/javascript-original.svg",
             create_lexer(lexers.JavaScript, "JavaScript"),
             lexers_menu,
         )
@@ -1213,7 +1243,7 @@ class Display:
             "Octave",
             None,
             "Change document lexer to: Octave",
-            "language_icons/logo_octave.png",
+            "language_icons/octave-file-icons.svg",
             create_lexer(lexers.Octave, "Octave"),
             lexers_menu,
         )
@@ -1221,7 +1251,7 @@ class Display:
             "PostScript",
             None,
             "Change document lexer to: PostScript",
-            "language_icons/logo_postscript.png",
+            "language_icons/postscript-file-icons.svg",
             create_lexer(lexers.PostScript, "PostScript"),
             lexers_menu,
         )
@@ -1229,7 +1259,7 @@ class Display:
             "Fortran77",
             None,
             "Change document lexer to: Fortran77",
-            "language_icons/logo_fortran77.png",
+            "language_icons/fortran-original.svg",
             create_lexer(lexers.Fortran77, "Fortran77"),
             lexers_menu,
         )
@@ -1237,7 +1267,7 @@ class Display:
             "IDL",
             None,
             "Change document lexer to: IDL",
-            "language_icons/logo_idl.png",
+            "language_icons/idl-file-icons.svg",
             create_lexer(lexers.IDL, "IDL"),
             lexers_menu,
         )
@@ -1245,7 +1275,7 @@ class Display:
             "CiCode",
             None,
             "Change document lexer to: CiCode",
-            "language_icons/logo_cicode.png",
+            "feather/air-grey/help-circle.svg",
             create_lexer(lexers.CiCode, "CiCode"),
             lexers_menu,
         )
@@ -1253,7 +1283,7 @@ class Display:
             "JSON",
             None,
             "Change document lexer to: JSON",
-            "language_icons/logo_json.png",
+            "language_icons/json-original.svg",
             create_lexer(lexers.JSON, "JSON"),
             lexers_menu,
         )

@@ -58,3 +58,39 @@ Nuitka LICENSE:
     Nuitka is a Python compiler compatible with Ex.Co..
     Nuitka is licensed under the Apache license.
 
+
+Feather Icons LICENSE:
+    The question-mark fallback icons are from Feather Icons.
+    Feather Icons is licensed under the MIT license.
+    See feather_icons_license.txt.
+
+
+File Icons LICENSE:
+    The *-file-icons.svg language icons are from the file-icons/icons repository.
+    File Icons is licensed under the ISC license.
+    See file_icons_license.txt.
+
+
+VS Code Icons LICENSE:
+    The *-vscode-icons.svg language icons are from the vscode-icons repository.
+    VS Code Icons is licensed under the MIT license.
+    See vscode_icons_license.txt.
+
+
+Material Icon Theme LICENSE:
+    The *-material.svg language icons are from the vscode-material-icon-theme
+    repository. Material Icon Theme is licensed under the MIT license.
+    See material_icon_theme_license.txt.
+
+
+Simple Icons LICENSE:
+    The *-simple-icons.svg language icons are from the Simple Icons repository.
+    Simple Icons is dedicated to the public domain under CC0 1.0 Universal.
+    See simple_icons_license.txt.
+
+
+HY LICENSE:
+    The Hy REPL icon is Cuddles, Hy's cuttlefish mascot, drawn by Karen
+    Rustard and released under CC0 1.0 Universal.
+    See hy_license.txt.
+

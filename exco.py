@@ -13,16 +13,17 @@ import os
 import sys
 import argparse
 import traceback
+from typing import Any
 import qt
 import data
 import settings
 import functions
-import components.fonts
-import components.signaldispatcher
 import components.processcontroller
-import components.communicator
-import components.thesquid
-import gui.mainwindow
+
+# The heavy GUI modules (gui.mainwindow, fonts, signal dispatcher, ...) are
+# imported inside 'main' once it is certain this process becomes a full
+# instance: a process that only hands its files over to a running instance
+# never pays for them.
 
 
 def parse_arguments():
@@ -50,7 +51,12 @@ def parse_arguments():
         action="store_true",
         default=False,
         dest="debug_mode",
-        help="Enable debug mode. Not used anymore.",
+        # The flag is still used: 'main' skips 'functions.output_redirect()'
+        # when it is set, so stdout/stderr stay on the console instead of
+        # going to '~/.exco/output/output.txt'. The help used to say "Not
+        # used anymore", which was wrong.
+        help="Enable debug mode: keep stdout/stderr on the console "
+        "instead of redirecting them to the output log file.",
     )
     # Logging mode
     arg_parser.add_argument(
@@ -118,6 +124,13 @@ def main():
     Main function of Ex.Co.
     """
 
+    # No uncaught exception may ever take the application down: PyQt6 aborts
+    # the process when an exception escapes a slot while 'sys.excepthook' is
+    # the default. Install the hooks before anything else and independently of
+    # the output redirection below: '--debug' skips the redirect, and a failure
+    # of the redirect was only printed, so in both cases the hook was missing.
+    functions.install_exception_hooks()
+
     # Check arguments
     options = parse_arguments()
     data.command_line_options = options
@@ -127,22 +140,57 @@ def main():
         # Redirect output to a file
         try:
             functions.output_redirect()
-        except:
+        except Exception:
             traceback.print_exc()
     if options.logging_mode == True:
         data.logging_mode = True
-    file_arguments = options.files
+    # Build the list of files to open on startup.
+    # 'options.files' is already a list: argparse runs 'parse_file_list' on
+    # the --files string. The single positional file is appended to it. This
+    # code used to call '.split(";")' on that list, so passing both --files
+    # and a positional file (e.g. 'exco.py -f "a.txt;b.txt" c.txt') crashed
+    # with AttributeError before the GUI started.
+    file_arguments: list[str] | None = None
+    candidate_files: list[str] = list(options.files or [])
     if options.single_file is not None:
-        if file_arguments is not None:
-            file_list = file_arguments.split(";")
-            file_list.append(options.single_file)
-            file_arguments = ";".join(file_list)
-        else:
-            file_arguments = [options.single_file]
-    if file_arguments == [""]:
-        file_arguments = None
+        candidate_files.append(options.single_file)
+    # Drop the empty entries a stray or trailing ';' produces ("a.txt;"),
+    # and make every path absolute. The list may be broadcast to an Ex.Co.
+    # instance that is already running (see below), and that instance would
+    # resolve a relative path against its own working directory, not this
+    # process's, and so open the wrong file or none at all.
+    candidate_files = [os.path.abspath(f) for f in candidate_files if f.strip() != ""]
+    if candidate_files:
+        file_arguments = candidate_files
 
-    # Create QT application, needed to use QT forms
+    # Process control. Hand the request to the most recently started running
+    # instance (it used to be broadcast, so with two instances running a file
+    # opened in both). Only a process that goes on to run as a full instance
+    # registers itself in the PID list: this process used to register first,
+    # and so was listed while it merely handed a message over and exited.
+    if settings.get("open-new-files-in-open-instance"):
+        other_instances: list[int] = [
+            pid
+            for pid in components.processcontroller.get_running_pids()
+            if pid != os.getpid()
+        ]
+        if other_instances:
+            _data: dict[str, Any] = (
+                {"command": "open", "arguments": file_arguments}
+                if file_arguments is not None
+                else {"command": "show", "arguments": None}
+            )
+            try:
+                if components.processcontroller.send_to_newest(_data) is not None:
+                    return
+            except Exception:
+                # Falling through starts a second full instance; leave a trace
+                # of why the running one could not be reached.
+                traceback.print_exc()
+    components.processcontroller.check_opened_excos()
+
+    # Create QT application, needed to use QT forms. This has to happen
+    # before the first widget or font is created; nothing above needs it.
     _configure_altgr_platform()
     app = qt.QApplication(sys.argv)
     # Save the Qt application to the global reference
@@ -150,41 +198,48 @@ def main():
     # Create a proxy style
     data.application.setStyle("Fusion")
 
-    # Process control
-    number_of_instances = components.processcontroller.check_opened_excos()
-    if settings.get("open-new-files-in-open-instance"):
-        if number_of_instances > 1 and file_arguments is not None:
-            try:
-                _data = {"command": "open", "arguments": file_arguments}
-                components.processcontroller.broadcast(_data)
-                return
-            except:
-                pass
-        elif number_of_instances > 1:
-            try:
-                _data = {"command": "show", "arguments": None}
-                components.processcontroller.broadcast(_data)
-                return
-            except:
-                pass
+    # Imported only now, see the note at the top of the module
+    # (aliases: a plain 'import a.b' in here would make 'components' a local
+    # name and break the 'components.processcontroller' uses above)
+    import components.fonts as exco_fonts
+    import components.signaldispatcher as exco_signaldispatcher
+    import components.thesquid as exco_thesquid
+    import gui.mainwindow as exco_mainwindow
 
     # Set default application font
-    components.fonts.set_application_font(
+    exco_fonts.set_application_font(
         settings.get("current_font_name"),
         settings.get("current_font_size"),
     )
     # Global signal dispatcher
-    data.signal_dispatcher = components.signaldispatcher.GlobalSignalDispatcher()
+    data.signal_dispatcher = exco_signaldispatcher.GlobalSignalDispatcher()
 
-    # Create the main window, pass the filename that may have been passed as an argument
-    main_window = gui.mainwindow.MainWindow(
-        new_document=options.new_document,
-        logging=data.logging_mode,
-        file_arguments=file_arguments,
-    )
-    components.thesquid.TheSquid.init_objects(main_window)
-    main_window.import_user_functions()
-    main_window.show()
+    # Create the main window, pass the filename that may have been passed as an argument.
+    # There is no running application to keep alive yet if this fails, so
+    # report it (log + dialog) and exit with an error code, instead of letting
+    # the traceback end the process unannounced.
+    try:
+        main_window = exco_mainwindow.MainWindow(
+            new_document=options.new_document,
+            logging=data.logging_mode,
+            file_arguments=file_arguments,
+        )
+        exco_thesquid.TheSquid.init_objects(main_window)
+        main_window.import_user_functions()
+        main_window.show()
+    except Exception:
+        functions.exception_hook(*sys.exc_info())
+        try:
+            qt.QMessageBox.critical(
+                None,
+                "Ex.Co.",
+                "Ex.Co. could not start. The error was written to:\n"
+                + functions.output_get_file(),
+            )
+        except Exception:
+            pass
+        functions.output_backup()
+        sys.exit(1)
     result = app.exec()
     functions.output_backup()
     sys.exit(result)

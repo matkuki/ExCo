@@ -6,12 +6,19 @@ For more information check the 'LICENSE.txt' file.
 For complete license information of the dependencies, check the 'additional_licenses' directory.
 """
 
-import os
-import sys
-import data
+# (The unused 'os', 'sys' and 'data' imports that used to be here are gone.)
 
 
 def check_shortcut_combination(combination_string: str) -> list[str] | None:
+    """
+    Split a shortcut such as "Ctrl+Shift+Plus" into its parts and normalise
+    key names ("plus" -> "+"). Returns the list of parts, or None when a part
+    is neither a modifier, a known key name nor a single character.
+
+    Nothing in Ex.Co. calls this at the moment (the import in
+    'settings/settings.py' only makes the module available). Note that it
+    does not know function keys ("F1" is rejected).
+    """
     keys: list[str] = []
     current_key: list[str] = []
     for c in combination_string:
@@ -48,7 +55,6 @@ def check_shortcut_combination(combination_string: str) -> list[str] | None:
         "pagedown": "pagedown",
         "delete": "delete",
         "insert": "insert",
-        "escape": "escape",
     }
     out_keys: list[str] = []
     valid: bool = True

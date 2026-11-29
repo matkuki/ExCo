@@ -167,7 +167,7 @@ class ContextMenu(gui.menu.Menu):
             main_form.open_file_markdown(file_path)
 
         action.triggered.connect(open_markdown)
-        action.setIcon(functions.create_icon("tango_icons/markdown.png"))
+        action.setIcon(functions.create_icon("language_icons/markdown-original.svg"))
         self.addSeparator()
         self.addAction(action)
 
@@ -633,7 +633,7 @@ class ContextButton(gui.custombuttons.CustomButton):
                     try:
                         # Execute the buttons stored function
                         self.function()
-                    except:
+                    except Exception:
                         traceback.print_exc()
                         message = "You need to focus one of the editor windows first!"
                         self.main_form.display.repl_display_message(
