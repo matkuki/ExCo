@@ -1,0 +1,61 @@
+{%- comment -%} Section header {% comment %}nested{% endcomment %} {%- endcomment -%}
+{% # inline comment %}
+<!-- html comment -->
+<div class="hero {% if section.settings.wide %}wide{% endif %}" data-id='{{ section.id }}'>
+  <h1>{{ product.title | escape | truncate: 40, '...' }}</h1>
+  {%- assign price = product.price | money_with_currency -%}
+  {% for item in cart.items limit: 5 reversed %}
+    {% if forloop.first and item.quantity >= 2 or item.sku == blank %}
+      <img src="{{ item.image | img_url: '100x100' }}" alt="{{ item.title }}">
+    {% elsif item.price <> 0 %}
+      {{ item.price | default: 12.50 }}
+    {% else %}
+      {% render 'snippet-name', product: item, index: forloop.index0 %}
+    {% endif %}
+  {% endfor %}
+  {% for i in (1..5) %}{{ i }}{% endfor %}
+  {% liquid
+    # a comment line
+    assign x = 1
+    if x == 1
+      echo 'one'
+    endif
+  %}
+  {% raw %}{{ not liquid }}{% endraw %}
+  Unicode: čšž {{ 'ünï' | upcase }}
+</div>
+{% schema %}
+{ "name": "Hero", "settings": [] }
+{% endschema %}
+<style>
+  /* block comment */
+  @media (min-width: 600px) {
+    .hero:hover, #main > a[href^="http"]::before { color: #ff0000; margin: -0.5em 10px !important; }
+  }
+  .btn { background: {{ settings.accent }}; font-family: 'Inter', sans-serif; }
+</style>
+{% stylesheet %}
+  .card { padding: 1rem; }
+{% endstylesheet %}
+{% style %}
+  :root { --brand: {{ settings.brand }}; }
+{% endstyle %}
+{%- doc -%}
+  Renders a button.
+
+  @param {boolean} can_add - Whether it can be added.
+  @param {string} [class] - Extra classes.
+  @example
+  {% render 'button' %}
+{%- enddoc -%}
+<style>
+  .a { &:hover { color: red; } .b { margin: 0; } }
+</style>
+<script>
+  // line comment
+  class Cart extends HTMLElement { #x = 1; async add(id) { const r = await fetch(`/cart/${id}.js`); return r.json() / 2 > 0x1F ? /ab+c/gi.test("s") : 'q'; } }
+  var u = {{ product | json }};
+</script>
+{% javascript %}
+  function f(a) { return a / 2; }
+{% endjavascript %}

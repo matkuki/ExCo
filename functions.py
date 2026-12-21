@@ -236,6 +236,7 @@ __LANGUAGE_ICON_MAP: dict[str, str] = {
     "zig": "language_icons/zig-original.svg",
     "rust": "language_icons/rust-original.svg",
     "go": "language_icons/go-original.svg",
+    "liquid": "language_icons/html5-original.svg",
     # Generic configs/data
     "ini": "tango_icons/document-properties.png",
     # Fallbacks

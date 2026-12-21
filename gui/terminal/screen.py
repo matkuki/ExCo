@@ -12,7 +12,9 @@ For complete license information of the dependencies, check the 'additional_lice
 ##        - Alternate screen (47 / 1047 / 1049)
 ##        - Mouse tracking modes (1000 / 1002 / 1003 / 1006)
 ##        - Bracketed paste (2004)
-##        - Kitty keyboard protocol (CSI > / < / ? u)
+##        - Kitty keyboard protocol (CSI > / < / = / ? u), one stack per screen
+##        - DA1/DA2/XTVERSION, DECRQM, XTWINOPS size reports, DECRQSS, XTGETTCAP
+##        - Underline styles (4:n) and underline colour (58/59)
 ##        - OSC 0/1/2 title & icon, OSC 7 cwd, OSC 8 hyperlinks
 ##        - OSC 4 palette, OSC 10/11/12 default colours (+ 104/110/111/112)
 ##        - OSC 9/777 desktop notifications, OSC 52 clipboard
@@ -24,6 +26,7 @@ import base64
 import binascii
 import copy
 import inspect
+import pathlib
 import re
 import unicodedata
 from collections import deque
@@ -60,7 +63,7 @@ On Windows the backend uses pywinpty (ConPTY), on Linux it uses ptyprocess.
 """
     raise ImportError(msg)
 
-from gui.terminal.graphemes import cluster_width, is_combining, iter_clusters
+from gui.terminal.graphemes import ZWJ, cluster_width, is_combining, iter_clusters
 from gui.terminal.images import ImageStore, Placement
 from gui.terminal.reflow import ReflowResult, reflow
 
@@ -90,9 +93,72 @@ APP_CURSOR_KEYS_MODE: int = 1
 # application can switch it off with CSI ? 1007 l.
 ALTERNATE_SCROLL_MODE: int = 1007
 
+# Kitty keyboard protocol. Only "disambiguate escape codes" (1) is
+# implemented, so a request for more is stored - and reported to a query - as
+# that: claiming flags 2/4/8/16 would make an application wait for event types,
+# alternate keys or key-up reports that never come. Each screen has its own
+# stack (the protocol says so): a TUI on the alternate screen that pushes and
+# then crashes leaves the shell's flags on the primary screen untouched. The
+# alternate screen's stack starts empty every time it is entered.
+KITTY_KEYBOARD_SUPPORTED: int = 1
+KITTY_KEYBOARD_STACK_LIMIT: int = 16
+
+# Device attributes. DA1: a VT220-class terminal (62) with sixel graphics (4)
+# and ANSI colour (22) - pyte's VT102 '?6c' hid the sixel support from lsix,
+# chafa and img2sixel. DA2: terminal type 0 (VT100-compatible), firmware 10,
+# ROM 1, as Windows Terminal answers; claiming xterm (41) would make programs
+# switch on xterm-only behaviour by its patch level.
+PRIMARY_DA_REPLY: str = "\x1b[?62;4;22c"
+SECONDARY_DA_REPLY: str = "\x1b[>0;10;1c"
+TERMINAL_NAME: str = "ExCo"
+
+# DECRQM: the private modes this terminal implements, reported as set (1) or
+# reset (2) from the mode set; grapheme clustering (2027) is always on (3).
+# Any other mode is "not recognised" (0).
+DECRQM_PRIVATE_MODES: Set[int] = {
+    1,
+    5,
+    6,
+    7,
+    25,
+    47,
+    1000,
+    1002,
+    1003,
+    1004,
+    1006,
+    1007,
+    1047,
+    1049,
+    2004,
+    2026,
+}
+DECRQM_PERMANENTLY_SET: Set[int] = {2027}
+DECRQM_ANSI_MODES: Set[int] = {4, 20}
+
+# Underline style of SGR 4:n. The stream turns "4:n" into "4" followed by
+# UNDERLINE_STYLE_SGR + n, a value the parser can never produce itself (it
+# caps every parameter at 9999), so select_graphic_rendition can tell it from
+# a real SGR. 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
+UNDERLINE_STYLE_SGR: int = 10000
+UNDERLINE_STYLES: Tuple[int, ...] = (0, 1, 2, 3, 4, 5)
+
 # Largest DCS/APC payload the parser will buffer (bytes). Kitty graphics and
 # sixel arrive through this branch; anything larger is consumed and dropped.
 MAX_ESCAPE_PAYLOAD: int = 16 * 1024 * 1024
+
+# Printable ASCII: every character is one cell, one grapheme cluster (unless a
+# ZWJ precedes it or a combining mark follows it) and its own glyph under the
+# default charset, so a run of them can be written without pyte's per-character
+# draw (see ExtendedScreen._draw_ascii_row).
+_ASCII_RUN: Pattern[str] = re.compile(r"[\x20-\x7e]+")
+
+# The characters that end - or may end - a DCS/SOS/PM/APC payload (ESC of
+# ESC \\, BEL, C1 ST, and CAN/SUB, which cancel it) and an OSC payload (no
+# cancel). Everything before the first of them is payload, so the stream hands
+# the whole run to the state machine at once (ExtendedStream.feed).
+_DCS_STOP: Pattern[str] = re.compile("[\x1b\x07\x9c\x18\x1a]")
+_OSC_STOP: Pattern[str] = re.compile("[\x1b\x07\x9c]")
 
 # OSC 4 palette tokens. pyte emits an ANSI *name* for SGR 30-37 / 90-97 and a
 # bare hex string for a 256-colour index, so an override has to be keyed on
@@ -136,6 +202,41 @@ MAX_NOTIFICATION_BODY: int = 480
 # end; exit_code is only meaningful for "D" and None when the shell omitted
 # it (cmd.exe cannot report the code from PROMPT).
 PromptMark = Tuple[int, int, str, Optional[int]]
+
+
+# ConEmu's OSC 9;<n>[;...] subcommands (1-12): a bare number field first.
+_CONEMU_SUBCOMMAND: Pattern[str] = re.compile(r"^\d+(;|$)")
+
+# An absolute Windows path: a drive letter or a UNC share.
+_WINDOWS_ABSOLUTE: Pattern[str] = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+
+def path_to_file_uri(text: str) -> Optional[str]:
+    """``file:`` URI for an absolute path, or None for anything else.
+
+    OSC 9;9 carries a plain path, possibly in double quotes; the terminal's
+    cwd handling reads the URI form OSC 7 uses, so the path is converted.
+    A relative or empty path carries no location and is rejected.
+    """
+    path: str = text.strip()
+    if len(path) >= 2 and path[0] == path[-1] == '"':
+        path = path[1:-1]
+    if not path:
+        return None
+    # The extended-length forms name the same paths: \\?\C:\x is C:\x and
+    # \\?\UNC\server\share is \\server\share.
+    if path[:8].upper() == "\\\\?\\UNC\\":
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\"):
+        path = path[4:]
+    try:
+        if _WINDOWS_ABSOLUTE.match(path):
+            return pathlib.PureWindowsPath(path).as_uri()
+        if path.startswith("/"):
+            return pathlib.PurePosixPath(path).as_uri()
+    except ValueError:
+        return None
+    return None
 
 
 def _accepts_keywords(function: Any) -> bool:
@@ -214,9 +315,9 @@ def expand_sgr_subparameters(
     *params* holds the first value of every parameter; *groups* maps a
     parameter's index to all of its colon-separated parts (as strings, empty
     meaning "default"). ``38:2::r:g:b`` / ``38:2:cs:r:g:b`` become
-    ``38;2;r;g;b``, ``38:5:n`` becomes ``38;5;n``, an underline style
-    ``4:s`` becomes plain underline (``s`` = 0 switches it off) and the
-    underline colour (58/59) is dropped, since the grid has no such field.
+    ``38;2;r;g;b``, ``38:5:n`` becomes ``38;5;n`` (58, the underline colour,
+    likewise), and an underline style ``4:s`` becomes ``4`` followed by the
+    marker ``UNDERLINE_STYLE_SGR + s`` (``s`` = 0 is ``24``, underline off).
     """
 
     def number(text: str) -> int:
@@ -228,7 +329,7 @@ def expand_sgr_subparameters(
         if group is None:
             expanded.append(value)
             continue
-        if value in (38, 48):
+        if value in (38, 48, 58):
             rest: List[str] = group[1:]
             mode: int = number(rest[0]) if rest else 0
             if mode == 2:
@@ -242,12 +343,71 @@ def expand_sgr_subparameters(
                 expanded.extend([value, 5, number(rest[1])])
         elif value == 4:
             style: int = number(group[1]) if len(group) > 1 else 1
-            expanded.append(24 if style == 0 else 4)
-        elif value in (58, 59):
-            continue
+            if style == 0:
+                expanded.append(24)
+            elif style in UNDERLINE_STYLES:
+                expanded.extend([4, UNDERLINE_STYLE_SGR + style])
+            else:
+                expanded.append(4)
         else:
             expanded.append(value)
     return expanded
+
+
+_SGR_FOREGROUND: Dict[str, int] = {
+    name: code
+    for table in (pyte_graphics.FG_ANSI, pyte_graphics.FG_AIXTERM)
+    for code, name in table.items()
+    if name != "default"
+}
+_SGR_BACKGROUND: Dict[str, int] = {
+    name: code
+    for table in (pyte_graphics.BG_ANSI, pyte_graphics.BG_AIXTERM)
+    for code, name in table.items()
+    if name != "default"
+}
+
+
+def _sgr_colour(colour: str, table: Dict[str, int], extended: int) -> List[str]:
+    """SGR parameters selecting pyte colour token *colour*."""
+    if colour in table:
+        return [str(table[colour])]
+    if len(colour) == 6 and all(digit in _HEX_DIGITS for digit in colour):
+        return [
+            str(extended),
+            "2",
+            str(int(colour[0:2], 16)),
+            str(int(colour[2:4], 16)),
+            str(int(colour[4:6], 16)),
+        ]
+    return []
+
+
+def sgr_of(attrs: Any) -> str:
+    """The SGR parameters that recreate cell attributes *attrs* (for a
+    DECRQSS reply), starting from a reset: ``0;1;38;2;255;0;0``."""
+    parts: List[str] = ["0"]
+    if attrs.bold:
+        parts.append("1")
+    if getattr(attrs, "faint", False):
+        parts.append("2")
+    if attrs.italics:
+        parts.append("3")
+    if attrs.underscore:
+        style: int = int(getattr(attrs, "underline_style", 0))
+        parts.append("4:{}".format(style) if style > 1 else "4")
+    if attrs.blink:
+        parts.append("5")
+    if attrs.reverse:
+        parts.append("7")
+    if attrs.strikethrough:
+        parts.append("9")
+    parts.extend(_sgr_colour(attrs.fg, _SGR_FOREGROUND, 38))
+    parts.extend(_sgr_colour(attrs.bg, _SGR_BACKGROUND, 48))
+    underline_colour: Optional[str] = getattr(attrs, "underline_colour", None)
+    if underline_colour is not None:
+        parts.extend(_sgr_colour(underline_colour, {}, 58))
+    return ";".join(parts)
 
 
 class _TerminalRow(pyte_screens.StaticDefaultDict):
@@ -274,6 +434,64 @@ class _TerminalRow(pyte_screens.StaticDefaultDict):
         self.wrap_filler: int = 0
 
 
+class _DirtyRows(Set[int]):
+    """pyte's dirty-line set, which also remembers the row objects written.
+
+    The view keeps its rendered text in a frame image and, when the screen
+    scrolls, shifts the pixels instead of repainting every row (see
+    TerminalView._sync_frame). pyte moves whole row objects when it scrolls,
+    so a row object's identity follows its text; what the view cannot see
+    from identity alone is a row written in place. Every in-place write ends
+    in a dirty mark, so the rows marked are recorded here - except while
+    ``moving``, which index/reverse_index set: their marks only say that every
+    row moved. The record holds the rows (so an id() cannot be reused while
+    it is kept) and is bounded: past TOUCHED_LIMIT it gives up and reports
+    that everything may have changed.
+    """
+
+    TOUCHED_LIMIT: int = 4096
+
+    def __init__(self, screen: Any) -> None:
+        super().__init__()
+        self._screen: Any = screen
+        self.moving: int = 0
+        self._touched: Dict[int, Any] = {}
+        self._overflowed: bool = False
+
+    def _record(self, y: int) -> None:
+        if self._overflowed:
+            return
+        row: Any = self._screen.buffer.get(y)
+        if row is None:
+            return
+        self._touched[id(row)] = row
+        if len(self._touched) > self.TOUCHED_LIMIT:
+            self._touched = {}
+            self._overflowed = True
+
+    def add(self, y: int) -> None:
+        super().add(y)
+        if not self.moving:
+            self._record(y)
+
+    def update(self, *others: Iterable[Any]) -> None:
+        for other in others:
+            rows: List[Any] = list(other)
+            super().update(rows)
+            if not self.moving:
+                for y in rows:
+                    self._record(y)
+
+    def take_touched(self) -> Tuple[Dict[int, Any], bool]:
+        """The rows written since the last call, by id(), and whether the
+        record overflowed (then treat every row as written); resets both."""
+        touched: Dict[int, Any] = self._touched
+        overflowed: bool = self._overflowed
+        self._touched = {}
+        self._overflowed = False
+        return touched, overflowed
+
+
 class _Cell(pyte_screens.Char):
     """A pyte cell that also carries its OSC 8 hyperlink URI.
 
@@ -297,17 +515,40 @@ class _Cell(pyte_screens.Char):
     # SGR 2 (faint / dim). pyte's Char has no such field either, so it rides on
     # the cell the same way the link does, and is likewise only stored when set.
     faint: bool = False
+    # SGR 4:n underline style beyond a single line (2 double, 3 curly,
+    # 4 dotted, 5 dashed; 0 means "whatever 'underscore' says") and the SGR 58
+    # underline colour (pyte's colour token: a 6-digit hex string). Stored
+    # only when set, like the rest.
+    underline_style: int = 0
+    underline_colour: Optional[str] = None
+
+    def has_extras(self) -> bool:
+        """Whether the cell needs this type: pyte's Char cannot hold it."""
+        return (
+            self.hyperlink is not None
+            or self.faint
+            or self.underline_style > 1
+            or self.underline_colour is not None
+        )
 
     def _replace(self, **kwargs: Any) -> "_Cell":
         hyperlink: Optional[str] = kwargs.pop(
             "hyperlink", getattr(self, "hyperlink", None)
         )
         faint: bool = kwargs.pop("faint", getattr(self, "faint", False))
+        style: int = kwargs.pop("underline_style", getattr(self, "underline_style", 0))
+        colour: Optional[str] = kwargs.pop(
+            "underline_colour", getattr(self, "underline_colour", None)
+        )
         cell: "_Cell" = super()._replace(**kwargs)
         if hyperlink is not None:
             cell.hyperlink = hyperlink
         if faint:
             cell.faint = True
+        if style > 1:
+            cell.underline_style = style
+        if colour is not None:
+            cell.underline_colour = colour
         return cell
 
 
@@ -318,6 +559,30 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
     inline images (Kitty graphics / sixel).
     """
 
+    # pyte's HistoryScreen routes *every* attribute read through a Python
+    # __getattribute__ so it can wrap the stream events in before/after hooks
+    # for its own history paging (prev_page / next_page). This terminal never
+    # pages that way - the view scrolls through history.top itself - so the
+    # hooks only ever did one thing: set cursor.hidden from DECTCEM after each
+    # event. That costs ~0.4 us on each of the ~25 attribute reads per event
+    # and per drawn character; the plain object lookup is restored, and the
+    # stream applies the DECTCEM rule once per feed (sync_cursor_visibility).
+    __getattribute__ = object.__getattribute__
+
+    def sync_cursor_visibility(self) -> None:
+        """What HistoryScreen.after_event did after every event: the cursor
+        is shown exactly while DECTCEM (``?25``) is set. A restored or
+        alternate-screen cursor carries the visibility it was saved with, so
+        this has to run before anything reads ``cursor.hidden``."""
+        self.cursor.hidden = pyte_modes.DECTCEM not in self.mode
+
+    def prev_page(self) -> None:
+        """Disabled: pyte's paging moves rows into history.bottom, which the
+        view, reflow and the event hooks removed above all assume is empty."""
+
+    def next_page(self) -> None:
+        """Disabled with prev_page."""
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # Per-feed-chunk scroll tracking for the view's repaint decision:
         # pending_scroll is non-zero when the content moved vertically this
@@ -325,7 +590,9 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
         # super().__init__ because pyte's reset() runs during it; reset()
         # also clears keyboard_flags, so it lives here too.
         self.pending_scroll: int = 0
-        self.keyboard_flags: int = 0
+        # Kitty keyboard flag stacks, primary and alternate screen; the last
+        # entry is the current flags (see KITTY_KEYBOARD_SUPPORTED).
+        self._keyboard_stacks: Dict[bool, List[int]] = {False: [0], True: [0]}
         # Inline images (Kitty graphics / sixel). Declared before
         # super().__init__ because pyte's reset() runs during it and clears
         # the store.
@@ -362,6 +629,8 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
         # view; None when the last resize did not reflow.
         self.reflow_map: Optional[ReflowResult] = None
         super().__init__(*args, **kwargs)
+        # Remembers the rows written as well as their indices (_DirtyRows).
+        self.dirty = _DirtyRows(self)
         # pyte's Screen.__init__ rebuilds the mode set *after* calling
         # reset(), so the default-on alternate scroll is added again here.
         self.mode.add(ALTERNATE_SCROLL_MODE << 5)
@@ -404,6 +673,42 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
     def in_alt_screen(self) -> bool:
         return self._alt_saved is not None
 
+    # ------------------------------------------------------------------
+    # Kitty keyboard protocol flags
+    # ------------------------------------------------------------------
+
+    def _keyboard_stack(self) -> List[int]:
+        return self._keyboard_stacks[getattr(self, "_alt_saved", None) is not None]
+
+    @property
+    def keyboard_flags(self) -> int:
+        """The active screen's current Kitty keyboard flags."""
+        return self._keyboard_stack()[-1]
+
+    @keyboard_flags.setter
+    def keyboard_flags(self, value: int) -> None:
+        # CSI = flags ; mode u: changes the current entry, never the stack.
+        self._keyboard_stack()[-1] = max(0, value) & KITTY_KEYBOARD_SUPPORTED
+
+    def push_keyboard_flags(self, flags: int) -> None:
+        """CSI > flags u: save the current flags and make *flags* current.
+        The oldest entry goes once the stack is full, as the protocol allows."""
+        stack: List[int] = self._keyboard_stack()
+        stack.append(max(0, flags) & KITTY_KEYBOARD_SUPPORTED)
+        if len(stack) > KITTY_KEYBOARD_STACK_LIMIT:
+            del stack[0]
+
+    def pop_keyboard_flags(self, count: int = 1) -> None:
+        """CSI < count u: restore the flags *count* pushes back; popping
+        past the bottom leaves them all off."""
+        stack: List[int] = self._keyboard_stack()
+        for _ in range(max(1, count)):
+            if len(stack) > 1:
+                stack.pop()
+            else:
+                stack[0] = 0
+                break
+
     def _enter_alt_screen(self) -> None:
         if self._alt_saved is not None:
             return
@@ -422,6 +727,9 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             "placements": self.images.take_placements(),
         }
         self.prompt_marks.clear()
+        # Every program on the alternate screen starts with the legacy
+        # keyboard, whatever the last one left pushed.
+        self._keyboard_stacks[True] = [0]
         self.buffer.clear()
         self.cursor_position()
         self.erase_in_display(2)
@@ -521,6 +829,17 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             self.buffer[y].default = blank
 
     def index(self) -> None:
+        dirty: Any = self.dirty
+        moving: bool = isinstance(dirty, _DirtyRows)
+        if moving:
+            dirty.moving += 1
+        try:
+            self._index()
+        finally:
+            if moving:
+                dirty.moving -= 1
+
+    def _index(self) -> None:
         # While the alternate screen is active, keep the scrollback history
         # frozen; scrolled-out lines simply disappear.
         scrolled: bool = self._full_screen_margins() and self.cursor.y == self.lines - 1
@@ -581,6 +900,17 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             self.pending_scroll += 1
 
     def reverse_index(self) -> None:
+        dirty: Any = self.dirty
+        moving: bool = isinstance(dirty, _DirtyRows)
+        if moving:
+            dirty.moving += 1
+        try:
+            self._reverse_index()
+        finally:
+            if moving:
+                dirty.moving -= 1
+
+    def _reverse_index(self) -> None:
         scrolled: bool = self._full_screen_margins() and self.cursor.y == 0
         top_margin: int
         bottom_margin: int
@@ -637,8 +967,46 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
 
     def erase_characters(self, count: Optional[int] = None) -> None:
         self._blank_split_head(self.cursor.y, self.cursor.x)
+        self._blank_split_tail(
+            self.cursor.y, self.cursor.x, min(count or 1, self.columns - self.cursor.x)
+        )
         with self._erasing():
             super().erase_characters(count)
+
+    # ICH and DCH move cells sideways, and pyte moves a wide glyph's head and
+    # its stub as two unrelated cells: an edit that lands between them split
+    # the glyph, so the head went on drawing two cells wide over the cell that
+    # now followed it, or a stub without a head dropped a column from the
+    # row's text. As in xterm, a wide glyph an edit splits is erased.
+
+    def insert_characters(self, count: Optional[int] = None) -> None:
+        y: int = self.cursor.y
+        x: int = self.cursor.x
+        columns: int = self.columns
+        if x >= columns:
+            super().insert_characters(count)
+            return
+        line: Any = self.buffer[y]
+        stub: Any = line.get(x)
+        if stub is not None and stub.data == "":
+            self._blank_split_head(y, x)
+            line[x] = stub._replace(data=" ")
+        super().insert_characters(count)
+        # pyte shifts a cell onto index ``columns`` (one past the grid), and
+        # a head pushed into the last column lost its stub off the edge.
+        for column in [key for key in line if key >= columns]:
+            del line[column]
+        last: Any = line.get(columns - 1)
+        if last is not None and cluster_width(last.data) == 2:
+            line[columns - 1] = last._replace(data=" ")
+
+    def delete_characters(self, count: Optional[int] = None) -> None:
+        y: int = self.cursor.y
+        x: int = self.cursor.x
+        if x < self.columns:
+            self._blank_split_head(y, x)
+            self._blank_split_tail(y, x, min(count or 1, self.columns - x))
+        super().delete_characters(count)
 
     def erase_in_display(self, how: int = 0, *args: Any, **kwargs: Any) -> None:
         if how not in (0, 1, 2, 3):
@@ -679,6 +1047,8 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             return
         if how == 0:
             self._blank_split_head(self.cursor.y, self.cursor.x)
+        elif how == 1 and self.cursor.x < self.columns:
+            self._blank_split_tail(self.cursor.y, 0, self.cursor.x + 1)
         with self._erasing():
             super().erase_in_line(how, *args, **kwargs)
         row: Any = self.buffer.get(self.cursor.y)
@@ -907,6 +1277,14 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             # does not carry a location; keep the previous cwd.
             if param:
                 self.cwd = param
+        if code == "9" and param.startswith("9;"):
+            # ConEmu / Windows Terminal OSC 9;9;<path>: the same report as
+            # OSC 7, as a plain (optionally quoted) path. oh-my-posh and the
+            # Windows Terminal shell-integration snippets send it at every
+            # prompt. It is stored as the file URI OSC 7 would have carried.
+            uri: Optional[str] = path_to_file_uri(param[2:])
+            if uri is not None:
+                self.cwd = uri
         if code == "8":
             # OSC 8 - hyperlink: "params;uri". An empty URI terminates the
             # active link. The URI is stamped onto the cells drawn while it is
@@ -1068,9 +1446,10 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
                 return
             title, body = parts[1], parts[2]
         else:
-            # OSC 9:<message> (Windows Terminal / ConEmu). OSC 9;4 is
-            # ConEmu's progress report, not a notification.
-            if param.startswith("4;"):
+            # OSC 9:<message> (Windows Terminal / ConEmu). A leading number
+            # field is one of ConEmu's OSC 9;<n> subcommands - 9;4 progress,
+            # 9;9 working directory, ... - and never a message.
+            if _CONEMU_SUBCOMMAND.match(param):
                 return
             body = param
         title = self._one_line(title, MAX_NOTIFICATION_TITLE)
@@ -1289,6 +1668,75 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
         if self.respond is not None:
             self.respond(data)
 
+    def report_device_attributes(self, mode: int = 0, **kwargs: Any) -> None:
+        """DA1 (``CSI c`` / ``CSI 0 c``): see PRIMARY_DA_REPLY."""
+        if mode == 0 and not kwargs.get("private"):
+            self.write_process_input(PRIMARY_DA_REPLY)
+
+    def report_secondary_device_attributes(self) -> None:
+        """DA2 (``CSI > c``): see SECONDARY_DA_REPLY."""
+        self.write_process_input(SECONDARY_DA_REPLY)
+
+    def report_version(self) -> None:
+        """XTVERSION (``CSI > q``): ``DCS > | name(version) ST``."""
+        version: str = ""
+        try:
+            import data
+
+            version = str(data.application_version)
+        except Exception:
+            pass
+        self.write_process_input("\x1bP>|{}({})\x1b\\".format(TERMINAL_NAME, version))
+
+    def report_mode(self, mode: int, private: bool) -> None:
+        """DECRQM (``CSI ? Ps $ p`` / ``CSI Ps $ p``): ``CSI [?] Ps ; Pm $ y``.
+
+        Pm is 1 set, 2 reset, 3 permanently set, 0 not recognised. Programs
+        (neovim, helix, notcurses, Ink) ask before they rely on a mode -
+        synchronized output (2026) above all - and an unanswered query reads
+        as "not supported".
+        """
+        value: int = 0
+        if private:
+            if mode in DECRQM_PERMANENTLY_SET:
+                value = 3
+            elif mode in DECRQM_PRIVATE_MODES:
+                value = 1 if (mode << 5) in self.mode else 2
+        elif mode in DECRQM_ANSI_MODES:
+            value = 1 if mode in self.mode else 2
+        self.write_process_input(
+            "\x1b[{}{};{}$y".format("?" if private else "", mode, value)
+        )
+
+    def window_operation(self, *params: int, **kwargs: Any) -> None:
+        """XTWINOPS (``CSI Ps ; ... t``): only the size reports.
+
+        14 is the text area and 16 one cell in pixels (image tools such as
+        chafa and timg size their output by them), 18 the text area and 19
+        the screen in characters. Moving, resizing or iconifying the window
+        on an application's request is never done.
+        """
+        if kwargs.get("private") or not params:
+            return
+        cell_width: float = self.images.cell_width
+        cell_height: float = self.images.cell_height
+        operation: int = params[0]
+        if operation == 14:
+            self.write_process_input(
+                "\x1b[4;{};{}t".format(
+                    int(round(self.lines * cell_height)),
+                    int(round(self.columns * cell_width)),
+                )
+            )
+        elif operation == 16:
+            self.write_process_input(
+                "\x1b[6;{};{}t".format(int(round(cell_height)), int(round(cell_width)))
+            )
+        elif operation in (18, 19):
+            self.write_process_input(
+                "\x1b[{};{};{}t".format(operation - 10, self.lines, self.columns)
+            )
+
     def report_device_status(self, mode: int) -> None:
         """DSR; a cursor-position report never names a column past the grid.
 
@@ -1345,7 +1793,14 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             self.respond(response)
 
     def dcs(self, payload: str) -> None:
-        """Handle one DCS payload; only sixel graphics leave a placement."""
+        """Handle one DCS payload: DECRQSS and XTGETTCAP queries are
+        answered, sixel graphics leave a placement."""
+        if payload.startswith("$q"):
+            self._request_status_string(payload[2:])
+            return
+        if payload.startswith("+q"):
+            self._request_termcap(payload[2:])
+            return
         before: int = self.images.version
         placement: Optional[Placement] = self.images.sixel_dcs(
             payload, self._image_row(), self.cursor.x
@@ -1355,6 +1810,66 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             self._advance_after_image(self.cursor.y, placement.rows)
         elif self.images.version != before:
             self.dirty.update(range(self.lines))
+
+    def _request_status_string(self, setting: str) -> None:
+        """DECRQSS (``DCS $ q Pt ST``): ``DCS 1 $ r value ST``, or
+        ``DCS 0 $ r ST`` for a setting this terminal does not report."""
+        value: Optional[str] = None
+        if setting == "m":
+            value = sgr_of(self.cursor.attrs) + "m"
+        elif setting == "r":
+            top: int = 0
+            bottom: int = self.lines - 1
+            if self.margins is not None:
+                top, bottom = self.margins.top, self.margins.bottom
+            value = "{};{}r".format(top + 1, bottom + 1)
+        elif setting == " q":
+            shapes: Dict[str, int] = {"block": 1, "underline": 3, "bar": 5}
+            code: int = shapes.get(self.cursor_style, 1)
+            value = "{} q".format(code if self.cursor_blink else code + 1)
+        if value is None:
+            self.write_process_input("\x1bP0$r\x1b\\")
+        else:
+            self.write_process_input("\x1bP1$r{}\x1b\\".format(value))
+
+    def _termcap_values(self) -> Dict[str, str]:
+        """The XTGETTCAP capabilities this terminal answers, as terminfo
+        strings with real control characters."""
+        values: Dict[str, str] = {
+            "TN": "xterm-256color",
+            "Co": "256",
+            "colors": "256",
+            # Truecolour; neovim switches 'termguicolors' on when it is there.
+            "RGB": "8/8/8",
+            "Smulx": "\x1b[4:%p1%dm",
+            "Setulc": (
+                "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm"
+            ),
+        }
+        if self.clipboard_write_enabled:
+            # OSC 52 copy; only advertised while the user allows it.
+            values["Ms"] = "\x1b]52;%p1%s;%p2%s\x07"
+        return values
+
+    def _request_termcap(self, names: str) -> None:
+        """XTGETTCAP (``DCS + q hex-name;... ST``): one reply per name,
+        ``DCS 1 + r name=value ST`` or ``DCS 0 + r name ST``, hex-encoded."""
+        values: Dict[str, str] = self._termcap_values()
+        for encoded in names.split(";"):
+            try:
+                name: str = bytes.fromhex(encoded).decode("ascii")
+            except ValueError:
+                self.write_process_input("\x1bP0+r{}\x1b\\".format(encoded))
+                continue
+            value: Optional[str] = values.get(name)
+            if value is None:
+                self.write_process_input("\x1bP0+r{}\x1b\\".format(encoded))
+            else:
+                self.write_process_input(
+                    "\x1bP1+r{}={}\x1b\\".format(
+                        encoded, value.encode("utf-8").hex().upper()
+                    )
+                )
 
     def _advance_after_image(self, start_y: int, rows: int) -> None:
         """Move the cursor below an image, scrolling when it reaches the end.
@@ -1393,12 +1908,11 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
         """
         attrs: Any = self.cursor.attrs
         if self._active_hyperlink is None:
-            if isinstance(attrs, _Cell):
-                if not attrs.faint:
-                    self.cursor.attrs = pyte_screens.Char(*attrs)
-                elif attrs.hyperlink is not None:
-                    # Faint keeps the cell type, but the link has ended.
-                    self.cursor.attrs = attrs._replace(hyperlink=None)
+            if isinstance(attrs, _Cell) and attrs.hyperlink is not None:
+                attrs = attrs._replace(hyperlink=None)
+            if isinstance(attrs, _Cell) and not attrs.has_extras():
+                attrs = pyte_screens.Char(*attrs)
+            self.cursor.attrs = attrs
             return
         if not isinstance(attrs, _Cell):
             attrs = _Cell(*attrs)
@@ -1407,33 +1921,83 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
         self.cursor.attrs = attrs
 
     def select_graphic_rendition(self, *attrs: int) -> None:
-        """pyte's SGR plus faint (2), which pyte has no field for.
+        """pyte's SGR plus what pyte's Char has no field for: faint (2), the
+        underline style (4:n, 21 double) and the underline colour (58/59).
 
         The parameters are walked in order, skipping the arguments of an
         extended colour (``38;5;n`` / ``38;2;r;g;b``), so the ``2`` of a
-        truecolour sequence is not taken for "faint". 0 and 22 clear it.
+        truecolour sequence is not taken for "faint". 0 and 22 clear faint.
+        SGR 58 and its arguments are taken out before pyte sees them: pyte
+        does not know 58 and read ``58;2;255;0;0`` as faint, two unknowns and
+        two *resets*. A sequence that held nothing else does not reach pyte
+        at all, since an empty SGR there means "reset everything".
         """
-        faint: bool = bool(getattr(self.cursor.attrs, "faint", False))
+        before: Any = self.cursor.attrs
+        faint: bool = bool(getattr(before, "faint", False))
+        style: int = int(getattr(before, "underline_style", 0))
+        colour: Optional[str] = getattr(before, "underline_colour", None)
         params: Tuple[int, ...] = attrs or (0,)
+        passthrough: List[int] = []
         index: int = 0
         while index < len(params):
             value: int = params[index]
-            if value in (38, 48) and index + 1 < len(params):
-                index += 3 if params[index + 1] == 5 else 5
+            following: Tuple[int, ...] = params[index + 1 :]
+            if value in (38, 48) and following:
+                width: int = 3 if following[0] == 5 else 5
+                passthrough.extend(params[index : index + width])
+                index += width
                 continue
-            if value == 2:
-                faint = True
-            elif value in (0, 22):
-                faint = False
+            if value == 58:
+                if len(following) >= 2 and following[0] == 5:
+                    colour = pyte_graphics.FG_BG_256[min(following[1], 255)]
+                    index += 3
+                elif len(following) >= 4 and following[0] == 2:
+                    colour = "{:02x}{:02x}{:02x}".format(
+                        *[min(channel, 255) for channel in following[1:4]]
+                    )
+                    index += 5
+                else:
+                    # A malformed colour: its arguments are not attributes.
+                    index = len(params)
+                continue
+            if value >= UNDERLINE_STYLE_SGR:
+                style = value - UNDERLINE_STYLE_SGR
+                index += 1
+                continue
+            if value == 59:
+                colour = None
+            elif value == 21:
+                # ECMA-48 doubly underlined (xterm, kitty, VTE).
+                style = 2
+                passthrough.append(4)
+            else:
+                if value == 4:
+                    style = 1
+                elif value in (0, 24):
+                    style = 0
+                if value == 0:
+                    colour = None
+                if value == 2:
+                    faint = True
+                elif value in (0, 22):
+                    faint = False
+                passthrough.append(value)
             index += 1
-        super().select_graphic_rendition(*attrs)
+        if passthrough:
+            super().select_graphic_rendition(*passthrough)
         current: Any = self.cursor.attrs
-        if faint != bool(getattr(current, "faint", False)):
+        stored_style: int = style if style > 1 else 0
+        if (
+            faint != bool(getattr(current, "faint", False))
+            or stored_style != getattr(current, "underline_style", 0)
+            or colour != getattr(current, "underline_colour", None)
+        ):
             if not isinstance(current, _Cell):
                 current = _Cell(*current)
-            self.cursor.attrs = current._replace(faint=faint)
-            if not faint:
-                self._sync_hyperlink_attrs()
+            self.cursor.attrs = current._replace(
+                faint=faint, underline_style=stored_style, underline_colour=colour
+            )
+            self._sync_hyperlink_attrs()
 
     def draw(self, data: str) -> None:
         self._drawing = True
@@ -1473,32 +2037,172 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
         Left alone, the head keeps its two-cell glyph, which the view then
         draws across the cell that replaced the stub (a wide pair with an
         ``x`` typed over the stub of the first showed as a glyph under it).
+        The head is blanked only while it still is a two-cell glyph: typing
+        ``ab`` over a wide glyph wrote ``a`` into its head first, and the
+        stub check for ``b`` then blanked the ``a``.
         """
         if x <= 0 or x >= self.columns:
             return
         line: Any = self.buffer[y]
         stub: Any = line.get(x)
         head: Any = line.get(x - 1)
-        if stub is not None and stub.data == "" and head is not None:
+        if (
+            stub is not None
+            and stub.data == ""
+            and head is not None
+            and cluster_width(head.data) == 2
+        ):
             line[x - 1] = head._replace(data=" ")
 
-    def _draw_clusters(self, data: str) -> None:
-        """Draw a chunk one grapheme cluster at a time.
+    def _blank_split_tail(self, y: int, x: int, width: int) -> None:
+        """Blank the stub a *width*-cell write at column *x* is about to
+        orphan: the cell after the write, when the last cell written over is
+        the head of a two-cell glyph. Left alone, the stub kept its empty
+        text, so the row's text lost a column (``display`` and copy read it
+        as part of the glyph that was overwritten)."""
+        after: int = x + width
+        if width <= 0 or after >= self.columns:
+            return
+        line: Any = self.buffer[y]
+        head: Any = line.get(after - 1)
+        stub: Any = line.get(after)
+        if (
+            stub is not None
+            and stub.data == ""
+            and head is not None
+            and cluster_width(head.data) == 2
+        ):
+            line[after] = stub._replace(data=" ")
 
-        A single-codepoint cluster goes straight to pyte's ``draw()``: that is
-        the path every existing test exercises, including pyte's own NFC
-        folding of a composable combining mark. Only a multi-codepoint cluster
-        needs the custom path, because pyte cannot store more than one
-        codepoint per cell (except by NFC folding) and *breaks out of the
-        whole chunk* on a zero-width codepoint it cannot combine.
+    # Switched off by the tests, which compare the ASCII fast path with the
+    # per-cluster one.
+    fast_ascii: bool = True
+
+    def _draw_ascii_row(self, data: str, start: int, end: int) -> int:
+        """Write ``data[start:end]`` (printable ASCII, each character a
+        cluster of its own) from the cursor towards the end of its row and
+        return how many characters were written; 0 hands the next character
+        to the per-cluster path.
+
+        pyte's ``draw()`` does its charset, width, wrap and insert-mode work
+        for every character, and the per-cluster loop adds segmentation and
+        wide-glyph bookkeeping on top; plain output ran at ~0.15 MB/s.
+        This writes the cells exactly as ``draw()`` would for a width-1
+        character with nothing to wrap: it stops at the end of the row (the
+        wrap and its mark stay with pyte) and before a cell whose text is not
+        one printable ASCII character (a wide glyph or its stub needs the
+        split bookkeeping above). Any attributes - a hyperlink, faint - are
+        written as the cursor carries them, the ``_Cell`` by ``_replace``.
+        The caller rules out insert mode and a translating charset.
+        """
+        cursor: Any = self.cursor
+        x: int = cursor.x
+        columns: int = self.columns
+        if x >= columns:
+            return 0
+        count: int = min(end - start, columns - x)
+        y: int = cursor.y
+        line: Any = self.buffer[y]
+        get: Any = line.get
+        for column in range(x, x + count):
+            cell: Any = get(column)
+            if cell is not None:
+                text: str = cell.data
+                if len(text) != 1 or text > "\x7e":
+                    count = column - x
+                    break
+        if count <= 0:
+            return 0
+        attrs: Any = cursor.attrs
+        column = x
+        if type(attrs) is _Cell:
+            for char in data[start : start + count]:
+                line[column] = attrs._replace(data=char)
+                column += 1
+        else:
+            make: Any = tuple.__new__
+            cell_type: Any = type(attrs)
+            rest: Tuple[Any, ...] = tuple(attrs)[1:]
+            for char in data[start : start + count]:
+                line[column] = make(cell_type, (char,) + rest)
+                column += 1
+        if column == columns:
+            # Text in the last cell: see _wrap_unfitting_wide.
+            line.wrap_filler = 0
+        cursor.x = column
+        self._last_graphic = data[start + count - 1]
+        self.dirty.add(y)
+        return count
+
+    def _draw_clusters(self, data: str) -> None:
+        """Draw a chunk, plain ASCII runs a row at a time and everything else
+        one grapheme cluster at a time (see _draw_ascii_row).
+
+        A run is cut so that its ends are cluster boundaries: its first
+        character joins a preceding ZWJ, and its last one may take a combining
+        mark that follows, so both go with the clusters around them.
+        """
+        g_charset: Any = self.g1_charset if self.charset else self.g0_charset
+        if (
+            not self.fast_ascii
+            or g_charset is not pyte_charsets.LAT1_MAP
+            or pyte_modes.IRM in self.mode
+        ):
+            self._draw_cluster_run(data)
+            return
+        length: int = len(data)
+        position: int = 0
+        for match in _ASCII_RUN.finditer(data):
+            start: int
+            end: int
+            start, end = match.span()
+            if start > 0 and data[start - 1] == ZWJ:
+                start += 1
+            if end < length:
+                end -= 1
+            if end - start < 2:
+                continue
+            if start > position and not self._draw_cluster_run(data[position:start]):
+                return
+            while start < end:
+                written: int = self._draw_ascii_row(data, start, end)
+                if written == 0:
+                    # A wrap, or a cell the fast path leaves alone.
+                    if not self._draw_cluster_run(data[start]):
+                        return
+                    written = 1
+                start += written
+            position = end
+        if position < length:
+            self._draw_cluster_run(data[position:])
+
+    def _draw_cluster_run(self, data: str) -> bool:
+        """Draw *data* one grapheme cluster at a time; False when an
+        unprintable codepoint stopped it (the rest of the chunk is dropped).
+
+        Before a cluster overwrites cells, a wide glyph it would cut in half
+        is blanked (_blank_split_head / _blank_split_tail). A cursor in the
+        pending-wrap state wraps first, so the check sees the cells actually
+        written - pyte wraps inside draw(), and a character landing on a wide
+        glyph at the start of the next row left its stub behind. Insert mode
+        moves cells instead of overwriting them, so only the head is checked
+        there (insert_characters repairs the rest); blanking the tail first
+        turned the stub into a space that the insert then shifted, leaving a
+        glyph without its stub.
         """
         for cluster in iter_clusters(data):
             self._wrap_unfitting_wide(cluster_width(cluster))
             if len(cluster) == 1 and not (
                 is_combining(cluster) and cluster_width(cluster) == 0
             ):
+                if cluster_width(cluster) > 0:
+                    self._wrap_pending()
                 if self.cursor.x < self.columns and cluster_width(cluster) > 0:
                     self._blank_split_head(self.cursor.y, self.cursor.x)
+                    if pyte_modes.IRM not in self.mode:
+                        self._blank_split_tail(
+                            self.cursor.y, self.cursor.x, cluster_width(cluster)
+                        )
                 super().draw(cluster)
                 if cluster.isprintable():
                     self._last_graphic = cluster
@@ -1507,12 +2211,25 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
             if width < 0:
                 # pyte stops drawing the rest of the chunk at an unprintable
                 # codepoint; keep that, rather than skipping just this unit.
-                return
+                return False
+            if width > 0:
+                self._wrap_pending()
             if self.cursor.x < self.columns and width > 0:
                 self._blank_split_head(self.cursor.y, self.cursor.x)
+                if pyte_modes.IRM not in self.mode:
+                    self._blank_split_tail(self.cursor.y, self.cursor.x, width)
             self._draw_cluster(cluster, width)
             if width > 0:
                 self._last_graphic = cluster
+        return True
+
+    def _wrap_pending(self) -> None:
+        """Carry out a pending autowrap now, exactly as pyte's draw() would
+        at its start (mark the row, carriage return, line feed)."""
+        if self.cursor.x == self.columns and pyte_modes.DECAWM in self.mode:
+            self.dirty.add(self.cursor.y)
+            self.carriage_return()
+            self.linefeed()
 
     def _wrap_unfitting_wide(self, width: int) -> None:
         """Send a two-cell glyph that would start in the last column to the
@@ -1691,7 +2408,7 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
         super()._reset_history()
 
     def reset(self) -> None:
-        self.keyboard_flags = 0
+        self._keyboard_stacks = {False: [0], True: [0]}
         self._alt_saved = None
         self._alt_modes_active = set()
         self._drawing = False
@@ -1740,23 +2457,30 @@ class ExtendedScreen(pyte_screens.HistoryScreen):
 
 class ExtendedStream(pyte_streams.Stream):
     """
-    pyte Stream with extra protocol support: DECSCUSR, OSC 7/8 and the
-    Kitty keyboard protocol.
+    pyte Stream with extra protocol support: DECSCUSR, OSCs, the Kitty
+    keyboard protocol, terminal queries and APC/DCS payloads.
 
-    The parser FSM is copied from pyte 0.8.2 (LGPL, see pyte license) with
-    five additions:
-      - the OSC branch dispatches to ``screen.osc(code, param)`` so OSC 7
-        (cwd) and OSC 8 (hyperlinks) are surfaced;
+    The parser FSM is copied from pyte 0.8.2 (LGPL, see pyte license); the
+    main additions:
+      - the OSC branch dispatches to ``screen.osc(code, param)`` (cwd,
+        hyperlinks, title, palette, clipboard, notifications, marks);
       - a parameterless CSI ``s`` / CSI ``u`` is dispatched to
         ``screen.save_cursor`` / ``screen.restore_cursor`` (SCOSC / SCORC);
       - a CSI ``... SP q`` sequence (DECSCUSR) is dispatched to
         ``screen.set_cursor_style``;
-      - the Kitty keyboard protocol sequences ``CSI > flags u``,
-        ``CSI < flags u`` and ``CSI ? u`` set ``screen.keyboard_flags``
-        and answer the query via ``respond``;
+      - the Kitty keyboard protocol sequences ``CSI > flags u`` (push),
+        ``CSI < n u`` (pop n), ``CSI = flags ; mode u`` (set) and
+        ``CSI ? u`` (query) drive the screen's flag stack;
+      - ``CSI > c`` (DA2), ``CSI > q`` (XTVERSION) and ``CSI ? Ps $ p`` /
+        ``CSI Ps $ p`` (DECRQM) are answered; a private form whose handler
+        takes no ``private`` keyword is ignored rather than raising;
+      - ``:`` sub-parameters are kept (underline styles ``4:3``, colours);
       - APC and DCS payloads are captured and dispatched to ``screen.apc``
-        (Kitty graphics) and ``screen.dcs`` (sixel) instead of only being
-        swallowed.
+        (Kitty graphics) and ``screen.dcs`` (sixel, DECRQSS, XTGETTCAP)
+        instead of only being swallowed.
+
+    ``feed`` adds fast paths around the FSM (plain CSI, string payloads,
+    printable ASCII runs), each switchable for the differential tests.
 
     The CSI table also maps REP (``b``), CHT (``I``), CBT (``Z``) and SU/SD
     (``S``/``T``), which pyte leaves out.
@@ -1769,6 +2493,7 @@ class ExtendedStream(pyte_streams.Stream):
         "Z": "cursor_back_tab",
         "S": "scroll_up",
         "T": "scroll_down",
+        "t": "window_operation",
     }
 
     # A plain CSI sequence: digits and semicolons, then a final byte. Anything
@@ -1783,6 +2508,12 @@ class ExtendedStream(pyte_streams.Stream):
     _fsm_idle: bool = True
     # Switched off by the tests, which compare the fast path with the machine.
     fast_csi: bool = True
+    # While the state machine collects a string payload: the pattern of the
+    # characters that end (or may end) it, so feed() can send everything up
+    # to the next one in a single step; None otherwise.
+    _string_stop: Optional[Pattern[str]] = None
+    # Switched off by the tests, which compare bulk payloads with per-char.
+    fast_strings: bool = True
 
     def __init__(self, listener: Any) -> None:
         super().__init__(listener)
@@ -1794,6 +2525,7 @@ class ExtendedStream(pyte_streams.Stream):
         super()._initialize_parser()
         self._fsm_idle = True
         self._fast_csi_table = None
+        self._string_stop = None
 
     def _build_fast_csi_table(self) -> Dict[str, Any]:
         """{final byte: bound handler} for the sequences the fast path owns.
@@ -1837,6 +2569,7 @@ class ExtendedStream(pyte_streams.Stream):
         match_csi: Any = self._plain_csi.match
         if self.fast_csi:
             fast_table = self._fast_csi_table or self._build_fast_csi_table()
+        fast_strings: bool = self.fast_strings
         first_error: Optional[Exception] = None
         length: int = len(data)
         offset: int = 0
@@ -1882,16 +2615,29 @@ class ExtendedStream(pyte_streams.Stream):
                 else:
                     taking_plain_text = False
             else:
+                step: int = offset + 1
+                stop: Optional[Pattern[str]] = self._string_stop
+                if stop is not None and fast_strings:
+                    # Inside a DCS/APC/OSC payload: a Kitty image or an OSC
+                    # 52 copy is megabytes of base64, one generator round
+                    # trip per character. Everything up to the next possible
+                    # terminator is payload and goes in one step; the
+                    # terminator itself takes the ordinary path.
+                    found: Any = stop.search(data, offset)
+                    step = found.start() if found is not None else length
+                    if step == offset:
+                        step = offset + 1
                 try:
-                    taking_plain_text = send(data[offset : offset + 1])
+                    taking_plain_text = send(data[offset:step])
                     fsm_idle = bool(taking_plain_text)
                 except Exception as error:
                     first_error = first_error or error
                     taking_plain_text = self._taking_plain_text
                     fsm_idle = True  # _send_to_parser re-initialised the parser
-                offset += 1
+                offset = step
         self._taking_plain_text = taking_plain_text
         self._fsm_idle = fsm_idle
+        screen.sync_cursor_visibility()
         if first_error is not None:
             raise first_error
 
@@ -1940,8 +2686,10 @@ class ExtendedStream(pyte_streams.Stream):
         # private form such as CSI ? 6 n (DECXCPR), CSI ? 4 m (XTQMODKEYS) or
         # CSI ? r (XTRESTORE) raised TypeError inside the parser. Those are
         # ignored instead, as xterm ignores a private sequence it does not
-        # implement. The class attribute is inspected: HistoryScreen hands out
-        # every event wrapped in an inner(*args, **kwargs).
+        # implement. The class attribute is inspected, not the bound one: a
+        # screen whose __getattribute__ wraps its events (pyte's
+        # HistoryScreen does; ExtendedScreen restores the plain lookup) hands
+        # out an inner(*args, **kwargs) that always looks keyword-capable.
         private_finals: Set[str] = {
             final
             for final, name in self.csi.items()
@@ -1991,7 +2739,11 @@ class ExtendedStream(pyte_streams.Stream):
                         cancelled: bool = False
                         too_large: bool = False
                         while True:
+                            # A multi-character nxt is a run of payload with
+                            # no character of _DCS_STOP in it (feed()).
+                            self._string_stop = _DCS_STOP
                             nxt = yield None
+                            self._string_stop = None
                             if nxt == ESC:
                                 nxt2 = yield None
                                 if nxt2 == "\\":
@@ -2009,16 +2761,18 @@ class ExtendedStream(pyte_streams.Stream):
                                 chunk = nxt
                             if too_large:
                                 continue
-                            if len(payload) + len(chunk) > MAX_ESCAPE_PAYLOAD:
+                            # The cap is on the total in bytes, so a run and
+                            # the same characters one at a time end alike.
+                            encoded: bytes = (
+                                chunk.encode("ascii")
+                                if chunk.isascii()
+                                else chunk.encode("utf-8", "replace")
+                            )
+                            if len(payload) + len(encoded) > MAX_ESCAPE_PAYLOAD:
                                 too_large = True
                                 payload = bytearray()
                                 continue
-                            for captured in chunk:
-                                codepoint = ord(captured)
-                                if codepoint < 0x80:
-                                    payload.append(codepoint)
-                                else:
-                                    payload.extend(captured.encode("utf-8", "replace"))
+                            payload += encoded
                         if not cancelled and not too_large:
                             text: str = payload.decode("utf-8", "replace")
                             if introducer == "_":
@@ -2068,15 +2822,26 @@ class ExtendedStream(pyte_streams.Stream):
                                 break
                             if nxt == "u":
                                 current_flags: str = (flags.split(";") or [""])[-1]
-                                listener.keyboard_flags = int(current_flags or "1")
+                                listener.push_keyboard_flags(
+                                    min(int(current_flags or "0"), 9999)
+                                )
+                            elif nxt == "c" and flags in ("", "0"):
+                                listener.report_secondary_device_attributes()
+                            elif nxt == "q" and flags in ("", "0"):
+                                listener.report_version()
                         break
                     elif char == "<":
-                        # '<' pops the Kitty keyboard protocol.
+                        # '<' pops the Kitty keyboard protocol (CSI < n u,
+                        # n entries, default 1).
+                        count: str = ""
                         nxt = yield None
                         while nxt.isdigit() or nxt == ";":
+                            count += nxt
                             nxt = yield None
                         if nxt == "u":
-                            listener.keyboard_flags = 0
+                            listener.pop_keyboard_flags(
+                                min(int(count.split(";")[0] or "1"), 9999)
+                            )
                         break
                     elif char in CAN_OR_SUB:
                         draw(char)
@@ -2091,7 +2856,15 @@ class ExtendedStream(pyte_streams.Stream):
                         groups.setdefault(len(params), []).append(current)
                         current = ""
                     elif char == "$":
-                        yield None
+                        # DECRQM (CSI ? Ps $ p / CSI Ps $ p) is answered;
+                        # every other '$' sequence (DECCARA, DECCRA, ...)
+                        # is consumed through its final byte.
+                        nxt = yield None
+                        if nxt == "p":
+                            mode_text: str = current or (
+                                str(params[0]) if params else "0"
+                            )
+                            listener.report_mode(min(int(mode_text), 99999), private)
                         break
                     elif char == "=":
                         # '=' private marker: the Kitty keyboard protocol's
@@ -2190,7 +2963,9 @@ class ExtendedStream(pyte_streams.Stream):
                     collected: int = 0
                     overflow: bool = False
                     while True:
+                        self._string_stop = _OSC_STOP
                         char = yield None
+                        self._string_stop = None
                         if char == ESC:
                             char += yield None
                         if char in OSC_TERMINATORS:

@@ -33,6 +33,7 @@ from lexers.cicode import *
 from lexers.cython import *
 from lexers.functions import *
 from lexers.go import *
+from lexers.liquid import *
 from lexers.nim import *
 from lexers.oberon import *
 from lexers.php import *

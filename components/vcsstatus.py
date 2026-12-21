@@ -452,6 +452,17 @@ def _head_stamp(repo: RepoInfo, commit: str) -> str:
     return commit + "|" + "|".join(str(mark) for mark in marks)
 
 
+def forget_head(repo: RepoInfo) -> None:
+    """Drop *repo*'s cached commit details, so its next query re-reads them.
+
+    The explorer's Refresh calls this. `_head_stamp` notices a new commit and
+    most new tags, but not everything the details show: an hg phase change
+    (a push turns draft into public), or a git tag added to an existing
+    `refs/tags/<folder>/`, which leaves the mtime of `refs/tags` alone.
+    """
+    _head_cache.pop(path_key(repo.root), None)
+
+
 def head_info(repo: RepoInfo) -> HeadInfo | None:
     """The details of the checked-out commit; one `log` process per new commit."""
     commit: str | None = read_head_id(repo)

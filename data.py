@@ -39,7 +39,7 @@ These are the DEFAULT values, override them in the user
 configuration file!
 --------------------------------------------------------
 """
-application_version: str = "7.17.57"
+application_version: str = "7.18.2"
 # Global variables
 command_line_options: argparse.Namespace | None = None
 debug_mode: bool = False

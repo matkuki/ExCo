@@ -106,6 +106,7 @@ def _ensure_maps() -> None:
         "zig": lambda: lexers.Zig(),
         "rust": lambda: lexers.Rust(),
         "go": lambda: lexers.Go(),
+        "liquid": lambda: lexers.Liquid(),
     }
     _COMMENT_STYLE_MAP = {
         lexers.CustomPython: (False, "#", None),
@@ -143,6 +144,7 @@ def _ensure_maps() -> None:
         lexers.Zig: (False, "//", None),
         lexers.Rust: (False, "//", None),
         lexers.Go: (False, "//", None),
+        lexers.Liquid: (True, "{% comment %}", "{% endcomment %}"),
         # Comment styles for the lexers newly reachable from the file-type
         # map above. JSON has no comment syntax, so it falls back to the
         # '(False, None, None)' default in 'get_comment_style_for_lexer'.

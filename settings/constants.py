@@ -6,6 +6,7 @@ For more information check the 'LICENSE.txt' file.
 For complete license information of the dependencies, check the 'additional_licenses' directory.
 """
 
+import shutil
 from typing import Any
 
 import data
@@ -312,6 +313,24 @@ one_window_layout = """
 """
 General
 """
+
+
+def default_terminal_shell() -> str:
+    """The integrated terminal's shell for a new settings profile.
+
+    On Windows the most capable shell installed: PowerShell 7, then Windows
+    PowerShell, then cmd.exe - PowerShell has the fullest shell integration
+    (exit codes, command and output marks). An existing profile keeps the
+    shell it has stored. On Linux bash, the shell the integration hooks.
+    """
+    if not data.on_windows:
+        return "/bin/bash"
+    for name in ("pwsh.exe", "powershell.exe"):
+        if shutil.which(name):
+            return name
+    return "cmd.exe"
+
+
 settings_filename = {
     "mark-0": "exco.ini",
     "mark-1": "exco.mk1.ini",
@@ -328,9 +347,12 @@ default_settings: dict[str, Any] = {
         data.settings_directory, "repl_history.ini"
     ),
     "terminal": "x-terminal-emulator",  # Terminal console program used on GNU/Linux
-    "terminal-shell": "cmd.exe"
-    if data.on_windows
-    else "/bin/bash",  # Shell for the integrated terminal emulator
+    "terminal-shell": default_terminal_shell(),  # Shell for the integrated terminal emulator
+    # What the terminal tab does when its shell exits: "graceful" closes it
+    # after a normal exit (code 0) only and keeps a failed or instantly-ended
+    # shell's tab open with the reason, "always" closes it, "never" keeps it.
+    # A kept tab restarts the shell on Enter.
+    "terminal-close-on-exit": "graceful",
     "terminal-history": 1000,  # Scrollback lines of the integrated terminal emulator
     "terminal-font-name": None,  # Font for the integrated terminal emulator (None = editor font)
     "terminal-font-size": None,  # Font size for the integrated terminal emulator (None = editor font size)

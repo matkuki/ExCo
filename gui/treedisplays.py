@@ -32,6 +32,7 @@ import components.actionfilter
 import components.internals
 import components.osclipboard
 import components.osicons
+import components.standardplaces
 import components.thesquid
 import components.treefilter
 import components.vcsstatus
@@ -4550,6 +4551,13 @@ PROGRESS_LABEL_FALLBACK_WIDTH: int = 160
 # Horizontal padding of the repository label, both sides together (the
 # footer stylesheet uses half of it on each side).
 VCS_LABEL_PADDING: int = 8
+# The Places button is wider than the other footer buttons: its icon is the
+# home icon with the feather chevron-down after it (`_places_icon`).
+PLACES_ICON_SIZE: qt.QSize = qt.QSize(27, 16)
+PLACES_BUTTON_WIDTH: int = 35
+# Where the chevron's 14 px box starts: the glyph fills the middle of its
+# box, so this leaves about 3 px between the house and the chevron.
+PLACES_CHEVRON_X: int = 15
 
 
 class NavLocation(NamedTuple):
@@ -4589,6 +4597,33 @@ def _feather_icon(name: str) -> qt.QIcon:
         "air-grey" if settings.get_theme()["name"] == "Air" else "air-light-grey"
     )
     return functions.create_icon("feather/{}/{}.svg".format(variant, name))
+
+
+def _places_icon() -> qt.QIcon:
+    """The Places button's icon: the home icon, then the feather chevron-down
+
+    One icon rather than an icon plus text: a QPushButton renders no rich
+    text, and its own menu indicator needs setMenu(). The chevron comes in
+    the theme's variant (`_feather_icon`), so the icon is rebuilt on a theme
+    change. It is drawn once per device pixel ratio, so it stays sharp on a
+    scaled screen; QIcon.paint renders each part at the painter's ratio.
+    """
+    home: qt.QIcon = functions.create_icon("tango_icons/go-home.png")
+    chevron: qt.QIcon = _feather_icon("chevron-down")
+    width: int = PLACES_ICON_SIZE.width()
+    height: int = PLACES_ICON_SIZE.height()
+    icon: qt.QIcon = qt.QIcon()
+    for ratio in (1.0, 2.0):
+        pixmap: qt.QPixmap = qt.QPixmap(round(width * ratio), round(height * ratio))
+        pixmap.setDevicePixelRatio(ratio)
+        pixmap.fill(qt.Qt.GlobalColor.transparent)
+        painter: qt.QPainter = qt.QPainter(pixmap)
+        home.paint(painter, qt.QRect(0, 0, height, height))
+        # Set a little low, the chevron sits level with the house's walls
+        chevron.paint(painter, qt.QRect(PLACES_CHEVRON_X, 3, 14, 14))
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
 
 
 class TreeExplorer(TreeDisplayBase):
@@ -4695,7 +4730,8 @@ class TreeExplorer(TreeDisplayBase):
     nav_back_button: qt.QPushButton
     nav_forward_button: qt.QPushButton
     nav_up_button: qt.QPushButton
-    nav_home_button: qt.QPushButton
+    nav_places_button: qt.QPushButton
+    __places_menu: Menu | None = None
     __nav_back: list[NavLocation]
     __nav_forward: list[NavLocation]
     __nav_current: NavLocation | None
@@ -4706,6 +4742,9 @@ class TreeExplorer(TreeDisplayBase):
     # The poll baseline from the last answer; None until one arrives.
     __vcs_fingerprint: int | None
     __vcs_poll_pending: bool
+    # Status requests made so far; `refresh_view` compares it to see whether
+    # the listing it asked for re-queried the repository.
+    __vcs_requests: int
     # A shown-directory existence check is running on the hover pool.
     __vanish_check_pending: bool
     # Shared background-operation state. The workers are deliberately not
@@ -4808,6 +4847,7 @@ class TreeExplorer(TreeDisplayBase):
         self.__vcs_snapshot = None
         self.__vcs_fingerprint = None
         self.__vcs_poll_pending = False
+        self.__vcs_requests = 0
         self.__vcs_poll_result.connect(self.__on_vcs_poll_result)
         vcs_provider = components.vcsstatus.provider()
         vcs_provider.status_ready.connect(self.__on_vcs_status)
@@ -4931,7 +4971,7 @@ class TreeExplorer(TreeDisplayBase):
         # fixed-size and fill the 24 px row exactly, so there is nothing to
         # align vertically anyway.
 
-        # Navigation: back, forward, up, home
+        # Navigation: back, forward, up, places
         self.nav_back_button = self._add_footer_button(
             functions.create_icon("tango_icons/go-previous.png"),
             "Back (Alt+Left)",
@@ -4947,11 +4987,7 @@ class TreeExplorer(TreeDisplayBase):
             "Up (Alt+Up)",
             self.navigate_up,
         )
-        self.nav_home_button = self._add_footer_button(
-            functions.create_icon("tango_icons/go-home.png"),
-            "Home (Alt+Home)",
-            self.navigate_home,
-        )
+        self.nav_places_button = self._add_footer_places_button()
         # Separator
         self._make_vline()
         # Actions (new file / new directory) behind one popup button
@@ -5023,6 +5059,61 @@ class TreeExplorer(TreeDisplayBase):
         button.clicked.connect(lambda checked=False: self.__show_action_menu(button))
         return button
 
+    def _add_footer_places_button(self) -> qt.QPushButton:
+        """Add the footer's Places button: a dropdown of the standard places
+
+        It replaced the Home button. A click only pops up the menu, whose
+        first entry is Home; the chevron after the house says so. The menu is
+        not attached with setMenu(): QPushButton then opens it with a blocking
+        exec(), and builds it once, while this one is rebuilt on every click
+        so that it follows folders that appeared or went away.
+        """
+        button = self._create_footer_button(_places_icon(), "Places")
+        button.setIconSize(PLACES_ICON_SIZE)
+        button.setFixedSize(PLACES_BUTTON_WIDTH, 24)
+        button.clicked.connect(lambda checked=False: self.__show_places_menu(button))
+        return button
+
+    def __show_places_menu(self, button: qt.QPushButton) -> None:
+        """The footer's Places menu: the user's and the system's standard
+        places, plus Ex.Co.'s own (settings, working directory)
+
+        Built from `components.standardplaces.current_places()` each time,
+        so a folder that does not exist (or cannot be read) is simply not
+        offered. The place being shown is checked and bold. Choosing one is a
+        new navigation (`navigate_to_place`).
+        """
+        if self.__places_menu is not None:
+            self.__places_menu.setParent(None)  # type: ignore[call-overload]
+            self.__places_menu.deleteLater()
+        menu: Menu = Menu(self)
+        self.__places_menu = menu
+        current: NavLocation | None = self.__nav_current
+        group: str | None = None
+        for place in components.standardplaces.current_places():
+            if group is not None and place.group != group:
+                menu.addSeparator()
+            group = place.group
+            # '&' would be taken for a mnemonic marker ("OneDrive - A&B")
+            action: qt.QAction = qt.QAction(place.label.replace("&", "&&"), menu)
+            action.setIcon(_feather_icon(place.icon))
+            action.setToolTip("All drives" if place.path is None else place.path)
+            location: NavLocation = NavLocation(place.path, place.path is None)
+            if self.__nav_same(current, location):
+                action.setCheckable(True)
+                action.setChecked(True)
+                # Only the weight is set, so the rest still comes from the
+                # menu's own font
+                bold: qt.QFont = qt.QFont()
+                bold.setBold(True)
+                action.setFont(bold)
+            action.triggered.connect(
+                lambda checked=False, place=place: self.navigate_to_place(place)
+            )
+            menu.addAction(action)
+        origin: qt.QPoint = button.mapToGlobal(qt.QPoint(0, button.height()))
+        menu.popup(origin)
+
     def __displayed_directory(self) -> str | None:
         """The directory the view is listing, or None when it lists none
 
@@ -5073,7 +5164,7 @@ class TreeExplorer(TreeDisplayBase):
         menu.addSeparator()
         refresh_action: qt.QAction = qt.QAction("Refresh view", menu)
         refresh_action.setIcon(functions.create_icon("tango_icons/view-refresh.png"))
-        refresh_action.triggered.connect(self.refresh)
+        refresh_action.triggered.connect(self.refresh_view)
         menu.addAction(refresh_action)
 
         if directory is not None:
@@ -5261,6 +5352,8 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         """Re-apply the theme to the tree and the footer bar."""
         super().update_styles()
         self._apply_footer_theme(settings.get_theme())
+        # The Places chevron comes in the theme's feather variant
+        self.nav_places_button.setIcon(_places_icon())
 
     def new_file(self) -> None:
         """Create a new file in the current directory."""
@@ -5483,8 +5576,6 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 self.navigate_forward()
             elif key == "Key_Up":
                 self.navigate_up()
-            elif key == "Key_Home":
-                self.navigate_home()
 
     def __init_tree_model(self) -> qt.QStandardItemModel:
         self.horizontalScrollbarAction(1)
@@ -6007,6 +6098,33 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             scroll_restore=False,
         )
 
+    def refresh_view(self) -> bool:
+        """The "Refresh view" menu entry: reload the listing *and* the
+        repository state, bypassing what the VCS status caches.
+
+        A listing that lands re-queries the status anyway (`__vcs_refresh`),
+        and the cached commit details are dropped first so that query re-reads
+        them too (`forget_head`). When the listing cannot land (the directory
+        has become unreadable), the status of what is shown is queried on its
+        own; a slow read still pending is left alone, as its landing queries.
+        Paste and delete keep calling the plain `refresh`, which leaves the
+        commit details cached.
+        """
+        repo: components.vcsstatus.RepoInfo | None = self.__vcs_repo
+        if repo is not None:
+            components.vcsstatus.forget_head(repo)
+        requests: int = self.__vcs_requests
+        result: bool = self.refresh()
+        directory: str | None = self.current_viewed_directory
+        if (
+            self.__vcs_requests == requests
+            and self.__pending_listing is None
+            and directory is not None
+            and self.__shows_directory()
+        ):
+            self.__vcs_refresh(directory)
+        return result
+
     def __shows_directory(self) -> bool:
         """Whether the view lists a directory (not the drive list)."""
         if self.current_viewed_directory is None:
@@ -6431,7 +6549,7 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
             self.tree_menu.addSeparator()
         # New file
         refresh_action = qt.QAction("Refresh view", self.tree_menu)
-        refresh_action.triggered.connect(self.refresh)
+        refresh_action.triggered.connect(self.refresh_view)
         icon = functions.create_icon("tango_icons/view-refresh.png")
         refresh_action.setIcon(icon)
         self.tree_menu.addAction(refresh_action)
@@ -7931,7 +8049,7 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         return tree_model, base_item
 
     # ------------------------------------------------------------------
-    # Navigation history (back / forward / up / home)
+    # Navigation history (back / forward / up / places)
     # ------------------------------------------------------------------
     def __nav_same(self, first: NavLocation | None, second: NavLocation | None) -> bool:
         """Whether two locations are the same place ('D:' and 'd:/' are)."""
@@ -8042,12 +8160,24 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         """Go to the current user's home directory.
 
         Like Up this is a new navigation, so the place it leaves is pushed on
-        the back stack and Forward is cleared.
+        the back stack and Forward is cleared. The Places menu offers the same
+        as its first entry.
         """
         home: str = data.home_directory
         if not home:
             return False
         return bool(self.display_directory(home))
+
+    def navigate_to_place(self, place: components.standardplaces.Place) -> bool:
+        """Show *place*, an entry of the Places menu: a new navigation, like
+        Up and Home. Computer (``path`` None) is the drive list, Windows only.
+        False when the place cannot be shown (the error is reported)."""
+        if place.path is None:
+            if data.platform != "Windows":
+                return False
+            self.display_windows_disks()
+            return True
+        return bool(self.display_directory(place.path))
 
     def __nav_parent(self, location: NavLocation | None) -> NavLocation | None:
         """The location Up leads to, or None (drive list, filesystem root)."""
@@ -8105,12 +8235,6 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
                 self.__nav_parent(self.__nav_current),
                 "Up",
                 "Alt+Up",
-            ),
-            (
-                self.nav_home_button,
-                NavLocation(data.home_directory) if data.home_directory else None,
-                "Home",
-                "Alt+Home",
             ),
         ]
         for button, target, verb, shortcut in targets:
@@ -8186,6 +8310,7 @@ QPushButton#tree_explorer_paste_cancel:disabled {{
         at the next poll -- and the directory scan no longer runs on the GUI
         thread at every listing.
         """
+        self.__vcs_requests += 1
         components.vcsstatus.provider().request(directory, repo)
 
     def __vcs_repository_block(

@@ -9,6 +9,7 @@ For complete license information of the dependencies, check the 'additional_lice
 import codecs
 import os
 import re
+import socket
 import threading
 import time
 import traceback
@@ -34,9 +35,32 @@ import pyte
 import qt
 import settings
 
-from gui.terminal.backend import TerminalBackend, create_terminal_backend
-from gui.terminal.screen import ExtendedScreen, ExtendedStream
+from gui.terminal.backend import (
+    TerminalBackend,
+    cd_command,
+    create_terminal_backend,
+    shell_kind_of,
+)
+from gui.terminal.screen import (
+    KITTY_KEYBOARD_STACK_LIMIT,
+    ExtendedScreen,
+    ExtendedStream,
+)
 from gui.terminal.view import TerminalView
+
+# Modes a program that died with its shell may have left on, turned off
+# before a restart (the alternate screen is left separately): mouse
+# reporting and its encodings, focus events, bracketed paste, synchronized
+# output, insert mode, application cursor keys, a hidden cursor, autowrap
+# and the G0 charset. Origin mode is cleared directly (Terminal.restart):
+# its reset also moves the cursor home, and the new shell's first lines
+# would then overwrite the top of the screen. The scroll margins are
+# cleared there too, alongside it.
+RESTART_MODE_RESET: str = (
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l"
+    "\x1b[?2004l\x1b[?2026l\x1b[4l\x1b[?1l\x1b[?25h\x1b[?7h"
+    "\x1b(B\x0f"
+)
 
 # Windows console prompt: "PS C:\path>" or "C:\path>". Requires a drive
 # letter and a path separator so ordinary output lines ending in '>' are
@@ -45,6 +69,23 @@ _WINDOWS_PROMPT_RE: "re.Pattern[str]" = re.compile(r"^(?:PS\s+)?([A-Za-z]:[\\/].
 # Bash-style prompt: "user@host:/path$". The path must be absolute; the
 # trailing '$' is matched separately so it never lands in the captured path.
 _BASH_PROMPT_RE: "re.Pattern[str]" = re.compile(r"^[^@\s]+@[^:\s]+:(/.+)\$$")
+
+# What happens to the tab when the shell exits ('terminal-close-on-exit').
+CLOSE_ON_EXIT_ALWAYS: str = "always"
+CLOSE_ON_EXIT_GRACEFUL: str = "graceful"
+CLOSE_ON_EXIT_NEVER: str = "never"
+
+
+def _local_host_names() -> Set[str]:
+    """Host names an OSC 7 URI may carry for this machine."""
+    names: Set[str] = {"", "localhost"}
+    try:
+        host: str = socket.gethostname().lower()
+        names.add(host)
+        names.add(host.split(".", 1)[0])
+    except OSError:
+        pass
+    return names
 
 
 class Terminal(qt.QWidget):
@@ -79,6 +120,25 @@ class Terminal(qt.QWidget):
     _present_full: bool = False
     _present_timer: Optional[qt.QTimer] = None
     _osc7_applied_last: bool = False
+    # (rows, columns) last given to the PTY; None until the first resize.
+    _pty_size: Optional[Tuple[int, int]] = None
+    # The cell size in pixels given with it (see TerminalBackend.cell_pixels).
+    _pty_pixels: Tuple[int, int] = (0, 0)
+    # A shell that ends sooner than this after its start is treated as a
+    # failure to start: its tab stays open so the error can be read.
+    QUICK_EXIT_S: ClassVar[float] = 3.0
+    # How often the exit watcher asks whether the shell still runs, and how
+    # long the reader may keep draining output after it ended before the
+    # exit is handled without waiting for the end of the stream.
+    EXIT_POLL_S: ClassVar[float] = 0.2
+    EXIT_DRAIN_S: ClassVar[float] = 1.0
+    # The shell command the terminal was opened with (None: the setting),
+    # kept for a restart.
+    _shell: Optional[Union[str, List[str]]] = None
+    _started_at: float = 0.0
+    # The shell is gone and pressing Enter starts it again.
+    _restart_offered: bool = False
+    _process_exited: bool = False
 
     # Registry of live terminal instances; iterated by
     # 'shutdown_all_terminals' when the application quits so no PTY
@@ -162,18 +222,11 @@ class Terminal(qt.QWidget):
         self._osc7_seen = None
         self._osc7_valid = False
 
-        self.backend: Optional[TerminalBackend] = create_terminal_backend(
-            shell=shell,
-            cwd=cwd,
-            dimensions=(CONSOLE_HEIGHT, CONSOLE_WIDTH),
-        )
-        self.backend.spawn()
-
         if cwd is not None and os.path.isdir(cwd):
             self.current_working_directory = cwd
-
-        self._process_exited: bool = False
+        self._shell = shell
         self._last_title: Optional[str] = None
+        self.backend: Optional[TerminalBackend] = None
         self.process_exited.connect(self.__process_exited)
 
         # Track this instance and make sure quitting the application closes
@@ -194,13 +247,9 @@ class Terminal(qt.QWidget):
         self.pty_add_to_buffer.connect(  # type: ignore[call-arg]
             self.__send_buffer, qt.Qt.ConnectionType.QueuedConnection
         )
-        # Reading
-        self.__thread_pty_read: threading.Thread = threading.Thread(
-            target=self.__pty_read_loop,
-            args=[],
-            daemon=True,
-        )
-        self.__thread_pty_read.start()
+        # Spawn the shell and start reading it. A shell that cannot be
+        # started leaves the tab open with the reason in it.
+        self._start_shell(cwd)
 
         # Create the terminal rendering widget
         self.view: TerminalView = TerminalView(self, self)
@@ -281,35 +330,186 @@ class Terminal(qt.QWidget):
             except Exception:
                 pass
 
-    def __pty_read_loop(self) -> None:
+    def _start_shell(self, cwd: Optional[str]) -> bool:
+        """Spawn the shell in a new backend and start its reader thread.
+
+        Returns False when the shell could not be started: the error is
+        written into the terminal (with the setting to look at) and the
+        message log, and Enter tries again - the 'terminal-shell' setting is
+        read anew when the terminal was opened without an explicit shell.
+        """
+        rows: int = self.term_screen.lines
+        columns: int = self.term_screen.columns
+        backend: TerminalBackend = create_terminal_backend(
+            shell=self._shell, cwd=cwd, dimensions=(rows, columns)
+        )
+        try:
+            backend.spawn()
+        except Exception as ex:
+            self.backend = None
+            self._process_exited = True
+            self._restart_offered = True
+            shell: Any = backend.shell
+            self._write_notice(
+                "Could not start the shell {}: {}\r\n"
+                "Check the 'terminal-shell' setting, then press Enter to "
+                "try again.".format(
+                    repr(shell if isinstance(shell, str) else list(shell)), ex
+                ),
+                error=True,
+            )
+            self.__report_error("could not start {!r}".format(shell), ex)
+            return False
+        self.backend = backend
+        self._pty_size = (rows, columns)
+        # A new backend knows no cell size yet: forget the one sent to the
+        # last, so the next resize event hands it the pixel size (Linux).
+        self._pty_pixels = (0, 0)
+        self._started_at = time.monotonic()
+        self._process_exited = False
+        self._restart_offered = False
+        self._reader_stop = threading.Event()
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.__thread_pty_read: threading.Thread = threading.Thread(
+            target=self.__pty_read_loop,
+            args=[backend, self._reader_stop],
+            daemon=True,
+        )
+        self.__thread_pty_read.start()
+        self.__thread_exit_watch: threading.Thread = threading.Thread(
+            target=self.__exit_watch_loop,
+            args=[backend, self._reader_stop],
+            daemon=True,
+        )
+        self.__thread_exit_watch.start()
+        return True
+
+    def restart(self) -> None:
+        """Start the shell again in this tab, in the last known directory.
+
+        The scrollback stays: the new shell's output continues below the
+        old one's. Only for a terminal whose shell has ended.
+        """
+        if not self._process_exited:
+            return
+        old: Optional[TerminalBackend] = self.backend
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        # The modes a program left behind died with it: a TUI killed together
+        # with its shell left the alternate screen, mouse reporting,
+        # bracketed paste and the Kitty flags on, and the new shell's prompt
+        # then received clicks as escape codes. RIS would also empty the
+        # scrollback, which a restart keeps, so the modes are turned off one
+        # by one instead.
+        screen: ExtendedScreen = self.term_screen
+        if screen.in_alt_screen:
+            self.stream.feed("\x1b[?1049l")
+        self.stream.feed(RESTART_MODE_RESET)
+        screen.margins = None
+        screen.mode.discard(pyte.modes.DECOM)
+        screen.pop_keyboard_flags(KITTY_KEYBOARD_STACK_LIMIT + 1)
+        self.stream.feed("\x1b[0m\r\n")
+        if self._start_shell(self.current_working_directory):
+            # The spawn passed the grid but not the cell size in pixels;
+            # hand the new PTY the whole window size now rather than at the
+            # next resize, which may never come.
+            self.__resize_event(screen.columns, screen.lines)
+        view: Optional[TerminalView] = self.__dict__.get("view")
+        if view is not None:
+            view.schedule_repaint()
+
+    def _write_notice(self, text: str, error: bool = False) -> None:
+        """Write one of the terminal's own messages into the scrollback, on a
+        fresh line and dimmed (red for an error), with attributes reset."""
+        colour: str = "\x1b[31m" if error else "\x1b[2m"
+        self.stream.feed("\x1b[0m\r\n" + colour + text + "\x1b[0m\r\n")
+        view: Optional[TerminalView] = self.__dict__.get("view")
+        if view is not None:
+            view.schedule_repaint()
+
+    def __pty_read_loop(
+        self,
+        backend: Optional[TerminalBackend] = None,
+        stop: Optional[threading.Event] = None,
+    ) -> None:
+        # The backend and stop event are the ones this thread was started
+        # for: a restart replaces both attributes, and a thread still winding
+        # down must not start reading the new shell.
+        if backend is None:
+            backend = self.backend
+        if stop is None:
+            stop = self._reader_stop
+        # The loop reads until the end of the stream, not until the process
+        # is seen dead: output the shell wrote just before it ended is still
+        # in the pipe then (a failing profile's last error message), and
+        # stopping at the first failed isalive() dropped it.
         while True:
-            if self._reader_stop.is_set():
+            if stop.is_set():
                 break
-            backend: Optional[TerminalBackend] = self.backend
-            if backend is None or not backend.isalive():
+            if backend is None:
                 self._mark_process_exited()
                 break
             try:
                 data = backend.read()
             except EOFError:
-                self._mark_process_exited()
+                self._mark_process_exited(backend)
                 break
             except Exception:
                 # Reader thread: 'main_form.display' is not thread-safe
                 # here, so the trace goes to stderr instead of the UI.
                 traceback.print_exc()
-                if self._reader_stop.wait(0.001):
+                if stop.wait(0.001):
                     break
                 continue
+            if stop.is_set():
+                break
             if data is not None and data != b"" and data != "":
                 self._queue_output(data)
             else:
+                if backend.exited_at is not None:
+                    # Nothing more to drain from a process that has ended.
+                    self._mark_process_exited(backend)
+                    break
                 # No data available: block on the stop event instead of
                 # spinning, so an idle terminal does not wake the CPU.
-                if self._reader_stop.wait(0.05):
+                if stop.wait(0.05):
                     break
 
-    def _mark_process_exited(self) -> None:
+    def __exit_watch_loop(
+        self, backend: TerminalBackend, stop: threading.Event
+    ) -> None:
+        """Note when the shell ends, independently of the reader.
+
+        The reader learns of the exit only at the end of the stream, and
+        pywinpty delivers that seconds after a quick exit (about 8 s after
+        the start), which made the 'ended right after it started' rule never
+        fire on Windows. This thread records the moment the process was
+        first seen dead (TerminalBackend.exited_at, which the exit policy
+        measures) and, if the reader is still waiting for the end of the
+        stream EXIT_DRAIN_S later, handles the exit itself.
+        """
+        while not stop.wait(self.EXIT_POLL_S):
+            try:
+                alive: bool = backend.isalive()
+            except Exception:
+                alive = False
+            if alive:
+                continue
+            if backend.exited_at is None:
+                backend.exited_at = time.monotonic()
+            if not stop.wait(self.EXIT_DRAIN_S):
+                self._mark_process_exited(backend)
+            return
+
+    def _mark_process_exited(self, backend: Optional[TerminalBackend] = None) -> None:
+        """Report the shell's end once. *backend* is the one the calling
+        thread was started for: a thread of a shell that has since been
+        restarted must not mark the new one as ended."""
+        if backend is not None and self.__dict__.get("backend") is not backend:
+            return
         if self._process_exited:
             return
         self._process_exited = True
@@ -319,14 +519,51 @@ class Terminal(qt.QWidget):
             pass
 
     def __process_exited(self) -> None:
-        # The shell has terminated; close the terminal tab (if any) so the
-        # dead tab does not linger and accept input.
-        try:
-            parent: Any = getattr(self, "_parent", None)
-            if parent is not None and hasattr(parent, "close_tab"):
-                parent.close_tab(self)
-        except Exception:
-            pass
+        """The shell has ended: close the tab, or keep it with the reason.
+
+        'terminal-close-on-exit' decides. "graceful" (the default) closes
+        the tab after a normal exit (code 0) only; a shell that failed, or
+        ended within QUICK_EXIT_S of starting - a mistyped setting, a
+        crashing profile - keeps its tab, because closing it would take the
+        error message with it. "always" closes every time, "never" never.
+        A kept tab says how the shell ended, and Enter restarts it.
+        """
+        if self._restart_offered or self.__dict__.get("backend") is None:
+            return
+        # Output read before the exit may still be queued; show it first,
+        # so the message lands below the shell's last words.
+        while self.__dict__.get("_pending_output"):
+            self.__send_buffer()
+        backend: TerminalBackend = self.__dict__["backend"]
+        status: Optional[int] = backend.exit_status()
+        ended_at: float = (
+            backend.exited_at if backend.exited_at is not None else time.monotonic()
+        )
+        quick: bool = ended_at - self._started_at < self.QUICK_EXIT_S
+        policy: Any = settings.get("terminal-close-on-exit")
+        if policy not in (CLOSE_ON_EXIT_ALWAYS, CLOSE_ON_EXIT_NEVER):
+            policy = CLOSE_ON_EXIT_GRACEFUL
+        close: bool = policy == CLOSE_ON_EXIT_ALWAYS or (
+            policy == CLOSE_ON_EXIT_GRACEFUL and status in (0, None) and not quick
+        )
+        if close:
+            try:
+                parent: Any = getattr(self, "_parent", None)
+                if parent is not None and hasattr(parent, "close_tab"):
+                    parent.close_tab(self)
+                    return
+            except Exception:
+                pass
+        self._restart_offered = True
+        how: str = (
+            "with code {}".format(status) if status is not None else "(code unknown)"
+        )
+        self._write_notice(
+            "[The shell exited {}{}. Press Enter to restart it.]".format(
+                how, " right after it started" if quick else ""
+            ),
+            error=status not in (0, None),
+        )
 
     def _queue_output(self, data: Union[bytes, str]) -> None:
         """Reader thread: queue *data* for the GUI thread.
@@ -432,7 +669,24 @@ class Terminal(qt.QWidget):
             try:
                 parsed: ParseResult = urlparse(self.term_screen.cwd)
                 path: str = unquote(parsed.path)
-                if parsed.netloc and parsed.netloc.lower() != "localhost":
+                # Shells put their host name in the URI (bash's hook, fish,
+                # VTE's vte.sh); that is this machine, not a UNC server. A
+                # foreign host is a UNC share on Windows and, elsewhere, a
+                # remote (ssh) shell whose path means nothing here.
+                host: str = parsed.netloc.lower()
+                local: bool = host in _local_host_names()
+                if (
+                    local
+                    and data.on_windows
+                    and host not in ("", "localhost")
+                    and not re.match(r"/[A-Za-z]:", path)
+                ):
+                    # OSC 9;9 for \\THIS-PC\share arrives as
+                    # file://THIS-PC/share: on Windows a path with no drive
+                    # letter under this machine's name is a UNC share on it,
+                    # not a directory of the current drive.
+                    local = False
+                if not local:
                     path = "//" + parsed.netloc + path
                 if (
                     data.on_windows
@@ -574,8 +828,11 @@ class Terminal(qt.QWidget):
 
     def __input_sent(self, text: str) -> None:
         if self._process_exited:
-            # The shell has already terminated; drop the input instead of
-            # failing on a closed PTY.
+            # The shell has already terminated: Enter restarts it where the
+            # tab offers that, anything else is dropped instead of failing
+            # on a closed PTY.
+            if self._restart_offered and text == "\r":
+                self.restart()
             return
         backend: Optional[TerminalBackend] = self.backend
         if backend is None:
@@ -609,8 +866,20 @@ class Terminal(qt.QWidget):
             self.term_screen.resize(height, width)
             self.view.update()
             backend: Optional[TerminalBackend] = self.backend
-            if backend is not None:
+            # The view reports every pixel step of a resize; the PTY only has
+            # to hear about a grid (or cell size) that actually changed.
+            view: Any = self.__dict__.get("view")
+            cell_pixels: Tuple[int, int] = (
+                int(round(getattr(view, "_char_width", 0) or 0)),
+                int(round(getattr(view, "_char_height", 0) or 0)),
+            )
+            if backend is not None and (
+                self._pty_size != (height, width) or self._pty_pixels != cell_pixels
+            ):
+                backend.cell_pixels = cell_pixels
                 backend.setwinsize(height, width)
+                self._pty_size = (height, width)
+                self._pty_pixels = cell_pixels
         except Exception:
             # Resize failures are non-actionable; never propagate them out
             # of a geometry handler during interactive resizing.
@@ -663,7 +932,7 @@ class Terminal(qt.QWidget):
         OSC-painted palette, and the view repaints through the usual path.
         """
         self.stream.feed("\x1bc")
-        self.term_screen.dirty = set(range(self.term_screen.lines))
+        self.term_screen.dirty.update(range(self.term_screen.lines))
         if self._last_title:
             # RIS clears the title, which the tab title was following; put the
             # terminal's own name back instead of leaving a stale one.
@@ -672,9 +941,17 @@ class Terminal(qt.QWidget):
         self.view.schedule_repaint()
 
     def set_cwd(self, directory: str) -> None:
-        # Quote the directory so paths containing spaces survive the shell
-        # (cmd, PowerShell and bash all accept double-quoted paths).
-        self.execute_command('cd "{}"'.format(directory))
+        # One quoted form does not fit every shell: cmd.exe needs 'cd /d' to
+        # switch drives, and PowerShell and bash expand '$' and backticks
+        # inside double quotes.
+        self.execute_command(cd_command(directory, self.shell_kind()))
+
+    def shell_kind(self) -> str:
+        """Quoting rules of the running shell (backend.SHELL_*)."""
+        backend: Optional[TerminalBackend] = self.__dict__.get("backend")
+        if backend is not None:
+            return backend.shell_kind()
+        return shell_kind_of(None, data.on_windows)
 
     def setFocus(
         self, reason: qt.Qt.FocusReason = qt.Qt.FocusReason.NoFocusReason

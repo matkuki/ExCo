@@ -28,6 +28,7 @@ For complete license information of the dependencies, check the 'additional_lice
 import base64
 import binascii
 import math
+import zlib
 from typing import Dict, List, Optional, Set, Tuple
 
 from gui.terminal.reflow import ReflowResult
@@ -103,6 +104,26 @@ def _hls_to_rgb(hue: int, lightness: int, saturation: int) -> Tuple[int, int, in
         _clamp(int(round(channel(h) * 255))),
         _clamp(int(round(channel(h - 1.0 / 3.0) * 255))),
     )
+
+
+# The reply to a transfer whose data exceeded MAX_PAYLOAD_CHARS.
+TOO_LARGE_ERROR: str = "EFBIG:Image data too large"
+
+
+def _kitty_reply(control: Dict[str, str], error: Optional[str]) -> Optional[str]:
+    """The reply to a Kitty graphics command: ``OK`` (*error* None) or the
+    error, addressed with the command's ``i`` (and ``p``). None when the
+    command named no image or ``q`` silences this reply (1: OK only, 2: all)."""
+    image_id: str = control.get("i", "")
+    if not image_id:
+        return None
+    quiet: str = control.get("q", "0")
+    if quiet == "2" or (quiet == "1" and error is None):
+        return None
+    address: str = "i={}".format(image_id)
+    if control.get("p"):
+        address += ",p={}".format(control["p"])
+    return "\x1b_G{};{}\x1b\\".format(address, error or "OK")
 
 
 def _parse_number(value: str) -> int:
@@ -409,12 +430,16 @@ def crop_size(
 class _KittyChunk:
     """Accumulated Kitty APC fragments while ``m=1`` keeps the transfer open."""
 
-    __slots__ = ("control", "parts", "size")
+    __slots__ = ("control", "parts", "size", "too_large")
 
     def __init__(self, control: Dict[str, str], data: str) -> None:
         self.control: Dict[str, str] = dict(control)
         self.parts: List[str] = [data]
         self.size: int = len(data)
+        # Past MAX_PAYLOAD_CHARS the data is dropped, but the transfer is
+        # still followed to its last chunk so it can be answered (EFBIG) and
+        # its remaining chunks are not taken for new commands.
+        self.too_large: bool = False
 
 
 def _parse_kitty_control(text: str) -> Dict[str, str]:
@@ -615,55 +640,111 @@ class ImageStore:
             for key, value in control.items():
                 if key != "m":
                     self._chunk.control.setdefault(key, value)
-            self._chunk.parts.append(data_text)
             self._chunk.size += len(data_text)
             if self._chunk.size > MAX_PAYLOAD_CHARS:
-                self._chunk = None
-                return None, None
+                self._chunk.too_large = True
+                self._chunk.parts = []
+            elif not self._chunk.too_large:
+                self._chunk.parts.append(data_text)
             if control.get("m") == "1":
                 return None, None
             pending: _KittyChunk = self._chunk
             self._chunk = None
             control = pending.control
+            if pending.too_large:
+                return _kitty_reply(control, TOO_LARGE_ERROR), None
             data_text = "".join(pending.parts)
         elif control.get("m") == "1":
-            if len(data_text) > MAX_PAYLOAD_CHARS:
-                return None, None
             self._chunk = _KittyChunk(control, data_text)
+            if len(data_text) > MAX_PAYLOAD_CHARS:
+                self._chunk.too_large = True
+                self._chunk.parts = []
             return None, None
+        elif len(data_text) > MAX_PAYLOAD_CHARS:
+            return _kitty_reply(control, TOO_LARGE_ERROR), None
         return self._apply_kitty(control, data_text, row, column)
 
     def _apply_kitty(
         self, control: Dict[str, str], data_text: str, row: int, column: int
     ) -> Tuple[Optional[str], Optional[Placement]]:
+        """Run one Kitty graphics command and build its reply.
+
+        Like Kitty, a command that names an image (``i``) is answered with
+        ``OK`` or an error code - ``q=1`` drops the OK, ``q=2`` every reply -
+        so an application learns that a transmission failed instead of
+        waiting for an image that never shows. A query (``a=q``) decodes the
+        image it describes without keeping it: answering OK to everything
+        sent programs down a path (zlib data, files) that then failed
+        silently.
+        """
         action: str = control.get("a", "t")
         if action == "q":
-            image_id: str = control.get("i", "")
-            if image_id:
-                return "\x1b_Gi={};OK\x1b\\".format(image_id), None
-            return "\x1b_G;OK\x1b\\", None
+            # A query without data only asks whether the protocol is there.
+            error: Optional[str] = (
+                self._decode_kitty_image(control, data_text)[1] if data_text else None
+            )
+            if not control.get("i"):
+                # A bare support probe; answered regardless, as before.
+                return "\x1b_G;{}\x1b\\".format(error or "OK"), None
+            return _kitty_reply(control, error), None
         if action == "d":
             self._delete(control)
             return None, None
         if action == "p":
             image = self._transmitted(control)
             if image is None:
-                return None, None
-            return None, self._place(image, control, row, column)
+                return (
+                    _kitty_reply(
+                        control, "ENOENT:Put command refers to an unknown image"
+                    ),
+                    None,
+                )
+            return _kitty_reply(control, None), self._place(image, control, row, column)
         if action in ("t", "T"):
-            image = self._transmit(control, data_text)
+            image, error = self._transmit(control, data_text)
             if image is None:
-                return None, None
+                return _kitty_reply(control, error or "EINVAL:Invalid image"), None
             if action == "T":
-                return None, self._place(image, control, row, column)
-            return None, None
-        return None, None
+                return _kitty_reply(control, None), self._place(
+                    image, control, row, column
+                )
+            return _kitty_reply(control, None), None
+        return _kitty_reply(control, "EINVAL:Unknown action"), None
 
-    def _transmit(self, control: Dict[str, str], data_text: str) -> Optional[ImageData]:
-        """Decode a transmitted image and remember it by id."""
+    def _decode_kitty_image(
+        self, control: Dict[str, str], data_text: str
+    ) -> Tuple[Optional[Tuple[str, int, int, bytes]], Optional[str]]:
+        """Decode a Kitty transmission: ``((kind, width, height, data), None)``
+        or ``(None, error)`` with a Kitty error code.
+
+        Only direct transmission (``t=d``) is supported - reading a file or
+        shared memory named by the application is not - and the only
+        compression is zlib (``o=z``), inflated no further than
+        MAX_IMAGE_BYTES.
+        """
+        medium: str = control.get("t", "d") or "d"
+        if medium != "d":
+            return None, "EINVAL:Unsupported transmission medium t={}".format(medium)
+        if not "".join(data_text.split()).rstrip("="):
+            return None, "ENODATA:No image data"
         raw: Optional[bytes] = _decode_base64(data_text)
-        if raw is None or len(raw) > MAX_IMAGE_BYTES:
-            return None
+        if raw is None:
+            return None, "EINVAL:Invalid base64 data"
+        if not raw:
+            return None, "ENODATA:No image data"
+        compression: str = control.get("o", "")
+        if compression == "z":
+            inflater = zlib.decompressobj()
+            try:
+                raw = inflater.decompress(raw, MAX_IMAGE_BYTES + 1)
+            except zlib.error:
+                return None, "EINVAL:Invalid zlib data"
+            if len(raw) > MAX_IMAGE_BYTES or inflater.unconsumed_tail:
+                return None, "EFBIG:Image too large"
+        elif compression:
+            return None, "EINVAL:Unsupported compression o={}".format(compression)
+        if len(raw) > MAX_IMAGE_BYTES:
+            return None, "EFBIG:Image too large"
         image_format: int = _parse_number(control.get("f", "32") or "32")
         width: int = max(0, _parse_number(control.get("s", "0")))
         height: int = max(0, _parse_number(control.get("v", "0")))
@@ -671,20 +752,35 @@ class ImageStore:
             kind: str = "png"
             size: Optional[Tuple[int, int]] = _png_size(raw)
             if size is None:
-                return None
+                return None, "EINVAL:Not a PNG image"
             width, height = size
-        elif image_format == 24:
-            kind = "rgb"
-            if width <= 0 or height <= 0 or len(raw) < width * height * 3:
-                return None
-            raw = raw[: width * height * 3]
-        elif image_format == 32:
-            kind = "rgba"
-            if width <= 0 or height <= 0 or len(raw) < width * height * 4:
-                return None
-            raw = raw[: width * height * 4]
+        elif image_format in (24, 32):
+            kind = "rgb" if image_format == 24 else "rgba"
+            depth: int = 3 if image_format == 24 else 4
+            if width <= 0 or height <= 0:
+                return None, "EINVAL:Missing image size (s, v)"
+            if len(raw) < width * height * depth:
+                return None, "ENODATA:Insufficient image data"
+            raw = raw[: width * height * depth]
         else:
-            return None
+            return None, "EINVAL:Unknown image format f={}".format(image_format)
+        return (kind, width, height, raw), None
+
+    def _transmit(
+        self, control: Dict[str, str], data_text: str
+    ) -> Tuple[Optional[ImageData], Optional[str]]:
+        """Decode a transmitted image and remember it by id; the error
+        code instead when it cannot be decoded."""
+        decoded: Optional[Tuple[str, int, int, bytes]]
+        error: Optional[str]
+        decoded, error = self._decode_kitty_image(control, data_text)
+        if decoded is None:
+            return None, error
+        kind: str
+        width: int
+        height: int
+        raw: bytes
+        kind, width, height, raw = decoded
         image_id: int = _parse_number(control.get("i", "0"))
         if image_id <= 0:
             image_id = self._next_image_id
@@ -694,7 +790,7 @@ class ImageStore:
         image = ImageData(image_id, kind, width, height, raw)
         self._images[image_id] = image
         self._trim_transmitted()
-        return image
+        return image, None
 
     def _trim_transmitted(self) -> None:
         """Evict the oldest transmitted images over the total byte budget."""

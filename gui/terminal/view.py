@@ -13,8 +13,12 @@ For complete license information of the dependencies, check the 'additional_lice
 
 import bisect
 import functools
+import html
 import math
 import os
+import re
+import socket
+import time
 
 import data
 import functions
@@ -22,6 +26,7 @@ import gui.menu
 import qt
 import settings
 from typing import (
+    Callable,
     TYPE_CHECKING,
     Any,
     Dict,
@@ -35,6 +40,7 @@ from typing import (
     cast,
 )
 
+from gui.terminal.backend import quote_path, shell_kind_of
 from gui.terminal.findbar import TerminalFindBar
 from gui.terminal.graphemes import cluster_width
 from gui.terminal.screen import ExtendedScreen, PromptMark
@@ -45,6 +51,21 @@ if TYPE_CHECKING:
 # A selection is either a bare anchor (start cell) or a (start, end) pair;
 # all cells are (stack_row, column) tuples.
 Selection = Union[Tuple[int, int], Tuple[int, int, int, int]]
+
+
+class FindLine(NamedTuple):
+    """One logical line as the find scan sees it (see _find_line_at)."""
+
+    # The row objects it spans; the cache below holds them, which is what
+    # makes their id() safe to key on.
+    rows: Tuple[Any, ...]
+    # The text, case-folded per character (fold_for_find).
+    haystack: str
+    # Per character: the row (an offset into rows) and the first and last
+    # screen column of its cell.
+    offsets: List[int]
+    first: List[int]
+    last: List[int]
 
 
 class RowContext(NamedTuple):
@@ -61,6 +82,72 @@ class RowContext(NamedTuple):
     selection: Optional[Tuple[int, int, int, int]]
     find: Optional[List[Tuple[int, int]]]
     find_current: Optional[Tuple[int, int]]
+
+
+# Control characters a paste may not carry: every C0 control except TAB, LF
+# and CR, plus DEL and the C1 range. ESC above all - clipboard text holding
+# "ESC [ 201 ~" would end bracketed-paste mode early and have the rest of the
+# paste run as typed input; C1 0x9B is a one-byte CSI.
+_PASTE_DISALLOWED: "re.Pattern[str]" = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]"
+)
+
+# Link schemes handed to the system's URL opener. On Windows that opener ends
+# in os.startfile, which *runs* a file: target (an .exe, a .bat), so file:
+# links are opened by Ex.Co. itself and every other scheme is refused: the
+# text a link is drawn on need not say where it points.
+WEB_LINK_SCHEMES: Tuple[str, ...] = ("http", "https", "mailto")
+
+
+# Any run of CRs that ends a line, folded to the one LF it stands for.
+_PASTE_LINE_BREAK: "re.Pattern[str]" = re.compile("\r+\n")
+
+
+def sanitize_paste(text: str) -> str:
+    """Make clipboard or dropped text safe to send to the shell as a paste.
+
+    CRLF becomes LF (one line break per line, not Enter followed by Ctrl+J),
+    and so does CR CR LF (text that went through a CRLF conversion twice),
+    and the controls in _PASTE_DISALLOWED are removed, so a paste can neither
+    break out of bracketed-paste mode nor smuggle escape sequences in.
+    """
+    return _PASTE_DISALLOWED.sub("", _PASTE_LINE_BREAK.sub("\n", text))
+
+
+def fold_for_find(text: str) -> str:
+    """*text* in lower case, character by character, keeping any character
+    whose lower case is longer (U+0130 becomes two codepoints): the find scan
+    maps text indices to screen columns, so the length must not change."""
+    folded: str = text.lower()
+    if len(folded) == len(text):
+        return folded
+    return "".join(
+        lowered if len(lowered) == 1 else character
+        for character, lowered in ((character, character.lower()) for character in text)
+    )
+
+
+def local_link_path(url: "qt.QUrl") -> Optional[str]:
+    """The local path a ``file:`` URL names, or None when it names a path
+    on another host.
+
+    ``ls --hyperlink`` and ripgrep put the machine's own name in the host
+    part (``file://HOST/path``), which QUrl.toLocalFile() turns into a UNC
+    path - so those links failed - while a link to any other host made a
+    plain click open an SMB connection to it (a credential leak, and a GUI
+    freeze while the name resolves). An empty host, ``localhost`` and this
+    machine's name are local; any other host is refused before the file
+    system is touched.
+    """
+    host: str = url.host().lower()
+    if host and host != "localhost" and host != socket.gethostname().lower():
+        return None
+    path: str = url.path(qt.QUrl.ComponentFormattingOption.FullyDecoded)
+    if data.platform == "Windows":
+        if re.match(r"/[A-Za-z]:", path):
+            path = path[1:]
+        path = path.replace("/", os.sep)
+    return path
 
 
 # ANSI color palettes. 'default' is resolved at render time to the
@@ -104,6 +191,8 @@ class TerminalView(qt.QWidget):
     paste_event = qt.pyqtSignal(str)
     focused = qt.pyqtSignal()
 
+    # Until when (time.monotonic) a key press keeps the cursor visible.
+    _cursor_hold_until: float = 0.0
     # Cursor blink period in milliseconds (the default for the
     # terminal-cursor-blink-ms setting, and the fallback when it is unset)
     BLINK_INTERVAL_MS: int = 530
@@ -354,9 +443,27 @@ class TerminalView(qt.QWidget):
         self._find_index: int = -1
         self._find_current_row: int = -1
         self._find_current_span: Optional[Tuple[int, int]] = None
+        # A match that runs across a soft wrap has one (row, start, end) part
+        # per row; _find_parts lists them per match (parallel to
+        # _find_matches), and _find_current_extra holds the current match's
+        # parts after the first, keyed by stack row, for the highlight.
+        self._find_parts: List[List[Tuple[int, int, int]]] = []
+        self._find_current_extra: Dict[int, Tuple[int, int]] = {}
         # history_generation the matches were scanned against (a deque
         # overflow moves every stack row, exactly like a selection).
         self._find_gen: int = self._history_generation()
+        # Scanned scrollback lines by id() of their first row object, valid
+        # only while those very objects are still in place (see
+        # _rebuild_find_matches) and for the grid width they were read at.
+        self._find_line_cache: Dict[int, FindLine] = {}
+        self._find_cache_columns: int = 0
+        # The rendered text area (see _sync_frame): the image, the row object
+        # and overlay key each viewport row was rendered from, and the area
+        # that has to be rendered again before it is shown.
+        self._frame: Optional[qt.QImage] = None
+        self._frame_rows: List[Any] = []
+        self._frame_keys: List[Any] = []
+        self._frame_damage: qt.QRegion = qt.QRegion()
         self._find_bg: qt.QColor = qt.QColor("#ffe082")
         self._find_current_bg: qt.QColor = qt.QColor("#ffb300")
         self._find_fg: qt.QColor = qt.QColor("#000000")
@@ -536,23 +643,31 @@ class TerminalView(qt.QWidget):
         bottom: int = math.ceil((last + 1) * self._char_height)
         return qt.QRect(0, top, self._content_width, bottom - top)
 
-    def _repaint_rows(self, rows: Iterable[int], lines: int) -> None:
+    def _repaint_rows(
+        self, rows: Iterable[int], lines: int, render: bool = True
+    ) -> None:
         """Invalidate the given rows, coalescing each run of adjacent rows
         into one rectangle. A frame that dirties a whole viewport otherwise
         issues one ``QWidget.update(QRect)`` per line, and Qt has to merge
-        those regions itself; a contiguous run is a single band."""
+        those regions itself; a contiguous run is a single band.
+
+        *render* False repaints the bands from the frame as it is: for what
+        is drawn over the frame (the cursor), never into it."""
         valid: List[int] = sorted({y for y in rows if 0 <= y < lines})
         if not valid:
             return
+        invalidate: Callable[[qt.QRect], None] = (
+            self.update if render else functools.partial(qt.QWidget.update, self)
+        )
         first: int = valid[0]
         previous: int = first
         for y in valid[1:]:
             if y == previous + 1:
                 previous = y
                 continue
-            self.update(self._row_band_span(first, previous))
+            invalidate(self._row_band_span(first, previous))
             first = previous = y
-        self.update(self._row_band_span(first, previous))
+        invalidate(self._row_band_span(first, previous))
 
     def _recompute_geometry(self) -> None:
         scrollbar: qt.QScrollBar = self._scrollbar
@@ -578,11 +693,18 @@ class TerminalView(qt.QWidget):
         self._place_find_bar()
 
     def resizeEvent(self, event: qt.QResizeEvent) -> None:  # type: ignore[override]
-        self._clear_selection()
         self._recompute_geometry()
         cols: int
         rows: int
         cols, rows = self._terminal_size()
+        screen: ExtendedScreen = self.terminal.term_screen
+        if (cols, rows) == (screen.columns, screen.lines):
+            # A pixel step inside one cell: the grid, and so every stored
+            # cell coordinate, is unchanged. Keep the selection and the find
+            # hits, and do not wake the screen or the PTY for nothing.
+            self._place_copy_toast()
+            return super().resizeEvent(event)
+        self._clear_selection()
         # Capture the stack row the reader is looking at *before* the screen
         # re-wraps its rows; the reflow map then moves it to wherever that text
         # ended up. Only meaningful while scrolled back - at the bottom the
@@ -652,6 +774,8 @@ class TerminalView(qt.QWidget):
             find = self._find_spans.get(stack_row)
             if stack_row == self._find_current_row:
                 current = self._find_current_span
+            else:
+                current = self._find_current_extra.get(stack_row)
         return RowContext(stack_row, self._normalized_selection(), find, current)
 
     def _scroll_up(self, rows: int) -> None:
@@ -835,7 +959,9 @@ class TerminalView(qt.QWidget):
             # The scrollback shifted under the highlight (deque overflow or a
             # clear), so the recorded stack rows no longer point at the text
             # that matched; rescan it, exactly as the selection is dropped.
-            self._rescan_find()
+            # Output did this, not the reader: the current hit follows its
+            # text and the view stays where it is.
+            self._rescan_find(dropped=screen.history_generation - self._find_gen)
         if self._in_alt():
             self._scroll_offset = 0
             if not self._was_in_alt:
@@ -846,6 +972,16 @@ class TerminalView(qt.QWidget):
                 # mouse-capturing TUI is supported (the Shift bypass and the
                 # plain-drag overlay both rely on it).
                 self._clear_selection()
+                if self._find_query:
+                    # The hits are the normal screen's too, and would be
+                    # drawn over the application's text; the alternate
+                    # screen has no scrollback of ours to search.
+                    self._follow_find_matches(0)
+                    self._find_bar.set_status("No scrollback here")
+        elif self._was_in_alt and self._find_query:
+            # Back on the normal screen: its hits again, without moving the
+            # view the application handed back.
+            self._follow_find_matches(0)
         if self._selection is not None or self._selection_active:
             # The scrollback shifted under the selection (it overflowed or was
             # cleared), so its stored rows no longer delimit the text the user
@@ -853,17 +989,17 @@ class TerminalView(qt.QWidget):
             if self._sel_hist_gen != self._history_generation():
                 self._clear_selection()
         self._was_in_alt = self._in_alt()
-        if self._scroll_offset > 0 or resumed:
-            # History grew / content shifted, or a held-back frame is being
-            # released (its scrolls were consumed while it was held, so the
-            # dirty rows alone do not describe it); repaint everything visible.
-            self.update()
-        elif pending_scroll != 0:
-            # Content scrolled a whole viewport's worth of lines. A full
-            # repaint is cheap on a terminal-sized grid and avoids the
-            # QWidget::scroll() artifacts seen on some platforms; the
-            # cursor and selection overlays are repainted in the same pass.
-            self.update()
+        if self._scroll_offset > 0 or resumed or pending_scroll != 0:
+            # History grew under a scrolled-back view, a held-back frame is
+            # being released (its scrolls were consumed while it was held, so
+            # the dirty rows alone do not describe it), or the content
+            # scrolled. The dirty rows cannot say what moved, but the frame
+            # works it out (_sync_frame): rows that only moved are shifted,
+            # rows written in place were recorded by the screen. So the whole
+            # widget is shown again without a full render. QWidget::scroll()
+            # is still not used - it copies the child widgets over the find
+            # bar and the toast, the artifacts seen on some platforms.
+            self._show_frame()
         else:
             rows: List[int] = [y for y in dirty if 0 <= y < lines]
             cursor_y = screen.cursor.y
@@ -915,27 +1051,50 @@ class TerminalView(qt.QWidget):
         # (previous + current row) change on its phase toggle; no need to
         # repaint the whole viewport.
         if not screen.cursor.hidden and screen.cursor_blink:
-            self._blink_phase = not self._blink_phase
+            if time.monotonic() < self._cursor_hold_until:
+                # The user is typing: keep the cursor on (see
+                # _hold_cursor_visible) instead of blinking it away under
+                # the keystrokes.
+                self._blink_phase = True
+            else:
+                self._blink_phase = not self._blink_phase
             cursor_rows: List[int] = []
             if self._last_cursor_y is not None and 0 <= self._last_cursor_y < lines:
                 cursor_rows.append(self._last_cursor_y)
             if 0 <= screen.cursor.y < lines:
                 cursor_rows.append(screen.cursor.y)
-            self._repaint_rows(cursor_rows, lines)
+            self._repaint_rows(cursor_rows, lines, render=False)
         else:
             # Park on the visible phase, so a cursor that reappears - or a
             # style change back to a blinking one - is never caught mid-blink.
             self._blink_phase = True
 
+    def _hold_cursor_visible(self) -> None:
+        """Show the cursor now and keep it on for one blink period.
+
+        Called on every key press, as every mainstream terminal does: without
+        it a keystroke landing in the hidden half of the blink left the user
+        typing for up to one period with no cursor. The blink timer is not
+        restarted, so SGR-5 text keeps its own rhythm while the user types.
+        """
+        self._cursor_hold_until = (
+            time.monotonic() + self._blink_timer.interval() / 1000.0
+        )
+        if not self._blink_phase:
+            self._blink_phase = True
+            screen: ExtendedScreen = self.terminal.term_screen
+            self._repaint_rows([screen.cursor.y], screen.lines, render=False)
+
     def flash(self) -> None:
         """Visual bell: briefly lighten the viewport."""
         self._flash = True
-        self.update()
+        # The wash is drawn over the frame, never into it.
+        self._show_frame()
         qt.QTimer.singleShot(150, self._clear_flash)
 
     def _clear_flash(self) -> None:
         self._flash = False
-        self.update()
+        self._show_frame()
 
     # ------------------------------------------------------------------
     # Color resolution
@@ -978,9 +1137,268 @@ class TerminalView(qt.QWidget):
     # Painting
     # ------------------------------------------------------------------
 
+    # Switched off by the tests, which compare the shifted frame with one
+    # rendered from scratch.
+    frame_blit: bool = True
+
+    def update(self, *args: Any) -> None:  # type: ignore[override]
+        """QWidget.update, also marking the area for the frame to render
+        again: every change to what a row shows asks for its repaint here."""
+        self._damage_frame(*args)
+        super().update(*args)
+
+    def repaint(self, *args: Any) -> None:  # type: ignore[override]
+        self._damage_frame(*args)
+        super().repaint(*args)
+
+    def _show_frame(self) -> None:
+        """Repaint the whole widget without marking the frame for a full
+        render: what changed in it is for _sync_frame to find."""
+        qt.QWidget.update(self)
+
+    def _damage_frame(self, *args: Any) -> None:
+        if not args:
+            self._frame_damage = qt.QRegion(self.rect())
+        elif len(args) == 4:
+            self._frame_damage = self._frame_damage.united(qt.QRect(*args))
+        elif isinstance(args[0], qt.QRegion):
+            self._frame_damage = self._frame_damage.united(args[0])
+        else:
+            self._frame_damage = self._frame_damage.united(qt.QRect(args[0]))
+
+    def hideEvent(self, event: qt.QHideEvent) -> None:  # type: ignore[override]
+        # A hidden tab does not need its pixels; a maximised 4K view's frame is
+        # ~33 MB. It is rendered again, whole, when the tab is shown.
+        self._frame = None
+        self._frame_rows = []
+        self._frame_keys = []
+        super().hideEvent(event)
+
     def paintEvent(self, event: qt.QPaintEvent) -> None:  # type: ignore[override]
+        """Show the frame, rendering what changed into it first, then draw
+        the cursor and the visual bell over it."""
+        frame: Optional[qt.QImage] = self._ensure_frame()
         painter: qt.QPainter = qt.QPainter(self)
-        painter.fillRect(event.rect(), self._default_bg)
+        if frame is None:
+            painter.fillRect(event.rect(), self._default_bg)
+            painter.end()
+            return
+        self._sync_frame(frame)
+        damage: qt.QRegion = self._frame_damage.intersected(self.rect())
+        self._frame_damage = qt.QRegion()
+        if not damage.isEmpty():
+            frame_painter: qt.QPainter = qt.QPainter(frame)
+            frame_painter.setClipRegion(damage)
+            self._render_content(frame_painter, damage)
+            frame_painter.end()
+        ratio: float = frame.devicePixelRatio()
+        target: qt.QRect = event.rect()
+        painter.drawImage(
+            qt.QRectF(target),
+            frame,
+            qt.QRectF(
+                target.x() * ratio,
+                target.y() * ratio,
+                target.width() * ratio,
+                target.height() * ratio,
+            ),
+        )
+        self._paint_cursor(painter)
+        if self._flash:
+            # Visual bell: one final wash over the whole viewport, the glyphs
+            # included. Filling only event.rect() behind the grid lit just the
+            # band of a dirty-row repaint, and never the text at all.
+            painter.fillRect(self.rect(), qt.QColor(255, 255, 255, 40))
+        painter.end()
+
+    def _ensure_frame(self) -> Optional[qt.QImage]:
+        """The frame image for the current size and pixel ratio (a new one is
+        rendered whole); None while the widget has no area."""
+        ratio: float = self.devicePixelRatioF()
+        width: int = math.ceil(self.width() * ratio)
+        height: int = math.ceil(self.height() * ratio)
+        if width <= 0 or height <= 0:
+            return None
+        frame: Optional[qt.QImage] = self._frame
+        if (
+            frame is None
+            or frame.width() != width
+            or frame.height() != height
+            or frame.devicePixelRatio() != ratio
+        ):
+            frame = qt.QImage(
+                width, height, qt.QImage.Format.Format_ARGB32_Premultiplied
+            )
+            frame.setDevicePixelRatio(ratio)
+            self._frame = frame
+            self._frame_rows = []
+            self._frame_keys = []
+            self._frame_damage = qt.QRegion(self.rect())
+        return frame
+
+    def _frame_row_key(self, context: RowContext) -> Any:
+        """What, besides its cells, decides a row's pixels: its part of the
+        selection and its find highlights - in columns, so the key survives
+        the row moving to another stack index."""
+        span: Optional[Tuple[int, int]] = None
+        selection: Optional[Tuple[int, int, int, int]] = context.selection
+        row: int = context.stack_row
+        if selection is not None and row >= 0:
+            r0, c0, r1, c1 = selection
+            if r0 <= row <= r1:
+                if self._block_selection:
+                    span = (c0, c1)
+                else:
+                    span = (c0 if row == r0 else 0, c1 if row == r1 else -1)
+        find: Optional[Tuple[Tuple[int, int], ...]] = (
+            tuple(context.find) if context.find else None
+        )
+        return (span, find, context.find_current)
+
+    def _sync_frame(self, frame: qt.QImage) -> None:
+        """Bring the frame's rows up to date with as little rendering as
+        possible.
+
+        A scroll used to repaint every row (~35 ms for a maximised view, most
+        of a 40 ms present). pyte scrolls by moving row objects, so the row
+        object each viewport row was rendered from says where its pixels went:
+        when the rows moved by N as a block, the frame is shifted by N rows
+        and only the rows that are new, were written in place (the screen's
+        _DirtyRows record), or show a different selection or find highlight
+        are rendered - each with its neighbours, whose bands its glyphs' ink
+        may overhang, so the frame stays exactly what a full render would be.
+        The shift is only taken when it is a whole number of device pixels;
+        anything else renders those rows instead.
+        """
+        screen: ExtendedScreen = self.terminal.term_screen
+        lines: int = screen.lines
+        rows: List[Any] = []
+        keys: List[Any] = []
+        for y in range(lines):
+            context: RowContext = self._row_context(y)
+            if context.stack_row < 0:
+                rows.append(None)
+                keys.append(None)
+                continue
+            rows.append(self._stack_row_cells(context.stack_row))
+            keys.append(self._frame_row_key(context))
+        take: Any = getattr(screen.dirty, "take_touched", None)
+        touched: Dict[int, Any]
+        overflowed: bool
+        touched, overflowed = take() if take is not None else ({}, True)
+        old_rows: List[Any] = self._frame_rows
+        old_keys: List[Any] = self._frame_keys
+        self._frame_rows = rows
+        self._frame_keys = keys
+        if overflowed or len(old_rows) != lines:
+            self._frame_damage = qt.QRegion(self.rect())
+            return
+        shift: int = self._frame_shift(old_rows, rows) if self.frame_blit else 0
+        if shift:
+            self._shift_frame(frame, shift, lines)
+            # Damage queued before the shift (a blink tick, an update(rect))
+            # names pixels that have just moved: move it with them, or the
+            # band it names is re-rendered while the row that needed it, now
+            # elsewhere, keeps its stale pixels. A shift in logical pixels
+            # may be fractional, so both neighbouring whole offsets are taken.
+            if not self._frame_damage.isEmpty():
+                moved_by: float = shift * self._char_height
+                pending: qt.QRegion = self._frame_damage
+                self._frame_damage = pending.translated(
+                    0, -math.floor(moved_by)
+                ).united(pending.translated(0, -math.ceil(moved_by)))
+            if shift > 0:
+                old_rows = old_rows[shift:] + [None] * shift
+                old_keys = old_keys[shift:] + [None] * shift
+            else:
+                old_rows = [None] * -shift + old_rows[:shift]
+                old_keys = [None] * -shift + old_keys[:shift]
+        changed: Set[int] = set()
+        if shift > 0:
+            # The top row's band still holds the ink a glyph of the row that
+            # left above it hung into it (a block element is drawn a little
+            # past its cell); a fresh render has no row there.
+            changed.update((0, 1))
+        elif shift < 0:
+            changed.update((lines - 2, lines - 1, lines))
+        for y in range(lines):
+            row: Any = rows[y]
+            if (
+                row is None
+                or row is not old_rows[y]
+                or id(row) in touched
+                or keys[y] != old_keys[y]
+            ):
+                changed.update((y - 1, y, y + 1))
+        damage: qt.QRegion = self._frame_damage
+        for y in sorted(changed):
+            if 0 <= y < lines:
+                damage = damage.united(self._row_band(y))
+        if rows and rows[-1] is None or changed & {lines - 1, lines}:
+            # The strip below the last row belongs to no row.
+            bottom: int = math.floor(lines * self._char_height)
+            damage = damage.united(
+                qt.QRect(0, bottom, self.width(), self.height() - bottom)
+            )
+        self._frame_damage = damage
+
+    def _frame_shift(self, old_rows: List[Any], rows: List[Any]) -> int:
+        """How many rows the content moved up (negative: down) since the
+        frame was rendered, when it moved as a block by a whole number of
+        device pixels; 0 otherwise."""
+        lines: int = len(rows)
+        if not lines or rows[0] is None:
+            return 0
+        shift: int = 0
+        for index, old in enumerate(old_rows):
+            if old is rows[0]:
+                shift = index
+                break
+        else:
+            for index, row in enumerate(rows):
+                if row is not None and row is old_rows[0]:
+                    shift = -index
+                    break
+        if shift == 0:
+            return 0
+        # Every row both frames show must have moved by the same amount; a
+        # region scroll (a status line that stayed put) does not qualify.
+        for y in range(max(0, -shift), min(lines, lines - shift)):
+            if rows[y] is not old_rows[y + shift]:
+                return 0
+        pixels: float = abs(shift) * self._char_height * self.devicePixelRatioF()
+        if abs(pixels - round(pixels)) > 1e-6:
+            return 0
+        return shift
+
+    def _shift_frame(self, frame: qt.QImage, shift: int, lines: int) -> None:
+        """Move the frame's pixels *shift* rows up (negative: down) and the
+        paint-time row state with them."""
+        ratio: float = frame.devicePixelRatio()
+        pixels: int = int(round(abs(shift) * self._char_height * ratio))
+        height: int = frame.height()
+        if pixels >= height:
+            return
+        source: qt.QRect = (
+            qt.QRect(0, pixels, frame.width(), height - pixels)
+            if shift > 0
+            else qt.QRect(0, 0, frame.width(), height - pixels)
+        )
+        moved: qt.QImage = frame.copy(source)
+        moved.setDevicePixelRatio(ratio)
+        painter: qt.QPainter = qt.QPainter(frame)
+        painter.setCompositionMode(qt.QPainter.CompositionMode.CompositionMode_Source)
+        painter.drawImage(qt.QPointF(0.0, 0.0 if shift > 0 else pixels / ratio), moved)
+        painter.end()
+        self._blink_rows = {
+            y - shift for y in self._blink_rows if 0 <= y - shift < lines
+        }
+
+    def _render_content(self, painter: qt.QPainter, region: qt.QRegion) -> None:
+        """Render the text area within *region* (the painter is clipped to
+        it): background, images beneath, then the rows whose band - or a
+        neighbour's - the region touches."""
+        painter.fillRect(region.boundingRect(), self._default_bg)
         screen: ExtendedScreen = self.terminal.term_screen
         # Inline images sit beneath the glyph pass; the painter's clip region
         # already limits this to the invalidated band.
@@ -996,7 +1414,7 @@ class TerminalView(qt.QWidget):
             # borders of the rows around it chopped. Qt clips the paint to the
             # invalidated region, so only the overhanging ink of a neighbour
             # is redrawn; its own backgrounds fall outside the clip.
-            if not event.rect().intersects(
+            if not region.intersects(
                 self._row_band_span(max(y - 1, 0), min(y + 1, lines - 1))
             ):
                 continue
@@ -1005,13 +1423,6 @@ class TerminalView(qt.QWidget):
                 break
             row: Any = self._stack_row_cells(context.stack_row)
             self._paint_cells(painter, y, row, columns, context)
-        self._paint_cursor(painter)
-        if self._flash:
-            # Visual bell: one final wash over the whole viewport, the glyphs
-            # included. Filling only event.rect() behind the grid lit just the
-            # band of a dirty-row repaint, and never the text at all.
-            painter.fillRect(self.rect(), qt.QColor(255, 255, 255, 40))
-        painter.end()
 
     # ------------------------------------------------------------------
     # Inline images (Kitty graphics / sixel)
@@ -1029,7 +1440,12 @@ class TerminalView(qt.QWidget):
         if not placements:
             return
         top_stack: int = self._history_len() - self._scroll_offset
-        viewport: qt.QRectF = qt.QRectF(self.rect())
+        # Clipped to the grid: an image wider than it would otherwise paint
+        # into the scrollbar strip, which no row band covers, so the overflow
+        # outlived the image and moved with the text.
+        viewport: qt.QRectF = qt.QRectF(0.0, 0.0, self._content_width, self.height())
+        painter.save()
+        painter.setClipRect(viewport, qt.Qt.ClipOperation.IntersectClip)
         for placement in sorted(placements, key=lambda item: item.z_index):
             image: Optional[qt.QImage] = self._image_cache.get(placement.serial)
             if image is None:
@@ -1038,6 +1454,7 @@ class TerminalView(qt.QWidget):
             if not target.intersects(viewport):
                 continue
             painter.drawImage(target, image)
+        painter.restore()
 
     def _image_rect(self, placement: Any, top_stack: int) -> qt.QRectF:
         """Widget rectangle a placement occupies, clipped later by Qt.
@@ -1160,6 +1577,9 @@ class TerminalView(qt.QWidget):
         # below), so tracking it here costs one assignment per cell and keeps
         # _on_blink from having to rescan the grid on every tick.
         row_blinks: bool = False
+        # Whether a cell of this row has an underline the paint pass draws
+        # itself (see _painted_underline); tracked like row_blinks.
+        row_underlines: bool = False
         # A style run is resolved one cell ahead: the cell that breaks the run
         # is measured to detect the break, so its style is carried into the
         # next run instead of being resolved a second time as that run's first
@@ -1191,6 +1611,8 @@ class TerminalView(qt.QWidget):
                     # Recorded before the style break below, so the cell that
                     # ends the run is counted too.
                     row_blinks = True
+                if current.underscore and not row_underlines:
+                    row_underlines = self._painted_underline(current) > 0
                 # The run's first cell already has its style (computed above),
                 # so it is not resolved a second time; every following cell is
                 # resolved exactly once, and the one that breaks the run hands
@@ -1251,6 +1673,8 @@ class TerminalView(qt.QWidget):
                 if char == " " and not decorated:
                     continue
                 self._draw_glyph(painter, font, char, column, cells, baseline)
+        if row_underlines:
+            self._paint_underlines(painter, y, row, columns, context)
         # Publish (or retract) this row for the blink tick. Retracting matters
         # as much as publishing: a row whose blinking cells were overwritten
         # must stop being repainted on every phase toggle.
@@ -1515,10 +1939,15 @@ class TerminalView(qt.QWidget):
         """Styled font for a cell, drawn from a small cache keyed on the
         style flags (bold/italic/underline/strike) and the OSC 8 hyperlink
         state, so painting does not allocate a fresh QFont for every cell."""
+        # A styled or coloured underline is drawn by _paint_underlines, so
+        # the font must not add its own straight one under it.
+        underline: bool = bool(
+            (cell.underscore and not self._painted_underline(cell)) or link
+        )
         key: Tuple[bool, bool, bool, bool] = (
             cell.bold,
             cell.italics,
-            cell.underscore or link,
+            underline,
             cell.strikethrough,
         )
         font: Optional[qt.QFont] = self._style_fonts.get(key)
@@ -1528,7 +1957,7 @@ class TerminalView(qt.QWidget):
                 font.setBold(True)
             if cell.italics:
                 font.setItalic(True)
-            if cell.underscore or link:
+            if underline:
                 font.setUnderline(True)
             if cell.strikethrough:
                 font.setStrikeOut(True)
@@ -1577,6 +2006,7 @@ class TerminalView(qt.QWidget):
             faint,
             matched,
             current,
+            self._painted_underline(cell),
         )
         style: Optional[Tuple[qt.QColor, qt.QColor, qt.QFont]] = self._style_cache.get(
             key
@@ -1616,6 +2046,105 @@ class TerminalView(qt.QWidget):
                 self._style_cache.clear()
             self._style_cache[key] = style
         return style
+
+    @staticmethod
+    def _painted_underline(cell: Any) -> int:
+        """The underline style the paint pass draws for *cell* itself: 2-5
+        for SGR 4:2-4:5 (double, curly, dotted, dashed), 1 for a single line
+        in its own SGR 58 colour, 0 when there is none or the font's plain
+        underline does."""
+        if not cell.underscore:
+            return 0
+        style: int = getattr(cell, "underline_style", 0)
+        if style > 1:
+            return int(style)
+        if getattr(cell, "underline_colour", None) is not None:
+            return 1
+        return 0
+
+    def _paint_underlines(
+        self, painter: qt.QPainter, y: int, row: Any, columns: int, context: RowContext
+    ) -> None:
+        """Draw the row's styled and coloured underlines (see
+        _painted_underline), one stroke per run of equal style and colour so
+        a curly line stays one continuous wave."""
+        cell_width: float = self._char_width
+        cell_height: float = self._char_height
+        metrics: qt.QFontMetricsF = qt.QFontMetricsF(self._base_font)
+        thickness: float = max(1.0, metrics.lineWidth())
+        bottom: float = (y + 1) * cell_height
+        line_y: float = min(
+            y * cell_height + self._baseline + metrics.underlinePos(),
+            bottom - thickness,
+        )
+        painter.save()
+        painter.setRenderHint(qt.QPainter.RenderHint.Antialiasing, True)
+        x: int = 0
+        while x < columns:
+            cell: Any = row[x]
+            style: int = self._painted_underline(cell)
+            if not style:
+                x += 1
+                continue
+            colour_token: Optional[str] = getattr(cell, "underline_colour", None)
+            start: int = x
+            x += 1
+            while (
+                x < columns
+                and self._painted_underline(row[x]) == style
+                and getattr(row[x], "underline_colour", None) == colour_token
+            ):
+                x += 1
+            colour: qt.QColor = (
+                self._resolve_color(colour_token, True)
+                if colour_token is not None
+                else self._cell_style(cell, y, start, context)[0]
+            )
+            pen: qt.QPen = qt.QPen(colour, thickness)
+            pen.setCapStyle(qt.Qt.PenCapStyle.FlatCap)
+            if style == 4:
+                pen.setStyle(qt.Qt.PenStyle.DotLine)
+            elif style == 5:
+                pen.setStyle(qt.Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            left: float = start * cell_width
+            right: float = x * cell_width
+            if style == 2:
+                gap: float = thickness * 1.5
+                upper: float = max(line_y - gap, y * cell_height + self._baseline)
+                painter.drawLine(qt.QPointF(left, upper), qt.QPointF(right, upper))
+                painter.drawLine(
+                    qt.QPointF(left, upper + 2 * gap),
+                    qt.QPointF(right, upper + 2 * gap),
+                )
+            elif style == 3:
+                amplitude: float = max(1.0, min(thickness * 1.5, bottom - line_y - 1.0))
+                centre: float = min(line_y, bottom - amplitude - thickness / 2.0)
+                period: float = max(4.0, cell_width)
+                # The wave is built relative to the row's top and the painter
+                # moved there: a stroked curve is rasterised slightly
+                # differently at another height, and a row the frame shifted
+                # has to match the same row rendered afresh.
+                top: float = y * cell_height
+                centre -= top
+                path: qt.QPainterPath = qt.QPainterPath(qt.QPointF(left, centre))
+                position: float = left
+                up: bool = True
+                while position < right:
+                    step: float = min(period / 2.0, right - position)
+                    peak: float = centre - amplitude if up else centre + amplitude
+                    path.quadTo(
+                        qt.QPointF(position + step / 2.0, peak),
+                        qt.QPointF(position + step, centre),
+                    )
+                    position += step
+                    up = not up
+                painter.translate(0.0, top)
+                painter.drawPath(path)
+                painter.translate(0.0, -top)
+            else:
+                painter.drawLine(qt.QPointF(left, line_y), qt.QPointF(right, line_y))
+        painter.restore()
 
     def _paint_cursor(self, painter: qt.QPainter) -> None:
         screen: ExtendedScreen = self.terminal.term_screen
@@ -1871,23 +2400,87 @@ class TerminalView(qt.QWidget):
             row[x].data or "" for x in range(max(start, 0), min(end, columns))
         )
 
+    def _stack_end(self) -> int:
+        """Number of rows in the stack (scrollback plus the live screen)."""
+        return self._history_len() + self.terminal.term_screen.lines
+
+    def _row_wrapped(self, stack_row: int) -> bool:
+        """Whether *stack_row* continues on the next row (a DECAWM soft wrap).
+
+        The screen marks the row object itself (screen._TerminalRow), so the
+        mark follows the text into the scrollback. The last stack row has no
+        continuation to join, whatever its mark says.
+        """
+        if not 0 <= stack_row < self._stack_end() - 1:
+            return False
+        return bool(getattr(self._stack_row_cells(stack_row), "wrapped", False))
+
+    def _row_content_columns(self, stack_row: int) -> int:
+        """Columns of a row that hold text: the width minus the trailing
+        filler a wide glyph that moved to the next row left behind."""
+        columns: int = self.terminal.term_screen.columns
+        if not self._row_wrapped(stack_row):
+            return columns
+        filler: int = int(
+            getattr(self._stack_row_cells(stack_row), "wrap_filler", 0) or 0
+        )
+        return max(columns - filler, 0)
+
+    def _logical_lines(
+        self,
+        first_row: int,
+        start_column: int,
+        last_row: int,
+        stop_column: Optional[int] = None,
+    ) -> List[str]:
+        """Text of the stack from (*first_row*, *start_column*) to
+        (*last_row*, *stop_column*), one string per logical line.
+
+        *stop_column* is exclusive (None means the end of the row). A row that
+        soft-wrapped is joined to the next one without a newline and is not
+        trimmed - its last cell is text, and a space there is part of the
+        line - while every logical line is right-trimmed at its end, exactly
+        as the per-row copy always trimmed. Copying a long command or URL
+        that wrapped therefore gives back the original single line.
+        """
+        columns: int = self.terminal.term_screen.columns
+        lines: List[str] = []
+        current: str = ""
+        for stack_row in range(first_row, last_row + 1):
+            first: int = start_column if stack_row == first_row else 0
+            stop: int = (
+                stop_column
+                if stack_row == last_row and stop_column is not None
+                else columns
+            )
+            soft: bool = stack_row < last_row and self._row_wrapped(stack_row)
+            if soft:
+                stop = min(stop, self._row_content_columns(stack_row))
+            text: str = self._row_text_range(stack_row, first, stop)
+            if soft:
+                current += text
+                continue
+            lines.append((current + text).rstrip())
+            current = ""
+        return lines
+
     def _selection_text(self) -> str:
         bounds: Optional[Tuple[int, int, int, int]] = self._normalized_selection()
         if bounds is None:
             return ""
         r0, c0, r1, c1 = bounds
+        if not self._block_selection:
+            # A linear selection follows the text, so soft-wrapped rows come
+            # back as the one line they were printed as.
+            return "\n".join(self._logical_lines(r0, c0, r1, c1 + 1))
         columns: int = self.terminal.term_screen.columns
         lines: List[str] = []
         for stack_row in range(r0, r1 + 1):
             row: Any = self._stack_row_cells(stack_row)
-            if self._block_selection:
-                # A block keeps the same column window on every row.
-                start: int = c0
-                end: int = min(c1, columns - 1)
-            else:
-                start = c0 if stack_row == r0 else 0
-                end = c1 if stack_row == r1 else columns - 1
-            text: str = "".join(row[x].data for x in range(start, end + 1))
+            # A block keeps the same column window on every row, so every
+            # row is its own line.
+            end: int = min(c1, columns - 1)
+            text: str = "".join(row[x].data for x in range(c0, end + 1))
             lines.append(text.rstrip())
         return "\n".join(lines)
 
@@ -1901,10 +2494,7 @@ class TerminalView(qt.QWidget):
     def _all_text(self) -> str:
         """Whole scrollback + screen as text, trailing blank rows dropped (the
         blank tail below the last printed line is not content)."""
-        screen: ExtendedScreen = self.terminal.term_screen
-        lines: List[str] = []
-        for stack_row in range(self._history_len() + screen.lines):
-            lines.append(self._row_text(stack_row).rstrip())
+        lines: List[str] = self._logical_lines(0, 0, self._stack_end() - 1)
         while lines and not lines[-1]:
             lines.pop()
         return "\n".join(lines)
@@ -1979,17 +2569,12 @@ class TerminalView(qt.QWidget):
         if start_row > last_stack_row or end_row < start_row:
             return ""
         end_row = min(end_row, last_stack_row)
-        columns: int = screen.columns
-        lines: List[str] = []
-        for row in range(start_row, end_row + 1):
-            # The mark columns are screen columns, so the row is cut by cell,
-            # not by string index (a wide glyph before the mark would shift it).
-            first_column: int = start_column if row == start_row else 0
-            stop_column: int = (
-                end_column if row == end_row and end_column is not None else columns
-            )
-            text: str = self._row_text_range(row, first_column, stop_column)
-            lines.append(text.rstrip())
+        # The mark columns are screen columns, so rows are cut by cell, not by
+        # string index (a wide glyph before the mark would shift it); wrapped
+        # output rows come back as the lines the command printed.
+        lines: List[str] = self._logical_lines(
+            start_row, start_column, end_row, end_column
+        )
         while lines and not lines[0]:
             lines.pop(0)
         while lines and not lines[-1]:
@@ -2126,11 +2711,19 @@ class TerminalView(qt.QWidget):
         self._copy_toast_timer.start()
 
     def paste(self) -> None:
-        text: str = self._paste_source()
-        if text:
-            if self.terminal.term_screen.bracketed_paste:
-                text = "\x1b[200~" + text + "\x1b[201~"
-            self.paste_event.emit(text)
+        self._emit_paste(self._paste_source())
+
+    def _emit_paste(self, text: str) -> None:
+        """Send *text* to the shell as a paste: sanitized (see
+        sanitize_paste) and wrapped in bracketed-paste markers when the
+        application asked for them. Every paste path - keyboard, menu,
+        middle-click and drag-and-drop - goes through here."""
+        text = sanitize_paste(text)
+        if not text:
+            return
+        if self.terminal.term_screen.bracketed_paste:
+            text = "\x1b[200~" + text + "\x1b[201~"
+        self.paste_event.emit(text)
 
     def _paste_source(self) -> str:
         """Text for a paste: the current selection, falling back to the
@@ -2383,9 +2976,9 @@ class TerminalView(qt.QWidget):
     def _word_range(
         self, position: qt.QPointF
     ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
-        """Return (start_cell, end_cell) of the word under *position*. Both
-        cells share the clicked stack row; the range always includes the
-        clicked cell (which may be a single glyph).
+        """Return (start_cell, end_cell) of the word under *position*. The
+        cells share the clicked stack row unless the word soft-wraps; the
+        range always includes the clicked cell (which may be a single glyph).
 
         A word that looks like part of a path may span spaces: see
         _bridge_left/_bridge_right for the (bounded, deliberately
@@ -2405,7 +2998,30 @@ class TerminalView(qt.QWidget):
         if self._is_path_prefix(chunk) or self._has_path_separator(chunk):
             end = self._bridge_right(row, end, columns)
             start = self._bridge_left(row, start)
-        return (stack_row, start), (stack_row, end)
+        # A word that soft-wrapped (a long URL or path) continues on the next
+        # row: follow it across the wrap in both directions. Only a chunk that
+        # touches the wrapped edge continues; the path bridging above stays
+        # within one row.
+        start_row: int = stack_row
+        end_row: int = stack_row
+        while end >= self._row_content_columns(end_row) - 1 and self._row_wrapped(
+            end_row
+        ):
+            following: Any = self._stack_row_cells(end_row + 1)
+            if self._word_boundary(following, 0):
+                break
+            end_row += 1
+            end = self._chunk_end(following, 0, columns)
+        while start == 0 and start_row > 0 and self._row_wrapped(start_row - 1):
+            last_column: int = self._row_content_columns(start_row - 1) - 1
+            if last_column < 0:
+                break
+            preceding: Any = self._stack_row_cells(start_row - 1)
+            if self._word_boundary(preceding, last_column):
+                break
+            start_row -= 1
+            start = self._chunk_start(preceding, last_column)
+        return (start_row, start), (end_row, end)
 
     def _select_word(self, position: qt.QPointF) -> None:
         """Select the word under *position* (double-click). Clicking blank
@@ -2429,13 +3045,20 @@ class TerminalView(qt.QWidget):
         self.update()
 
     def _select_line(self, position: qt.QPointF) -> None:
-        """Select the whole physical line under *position* (triple-click).
-        Trailing blanks are already trimmed by _selection_text."""
+        """Select the whole logical line under *position* (triple-click): the
+        clicked row plus the rows it soft-wraps onto and from. Trailing blanks
+        are already trimmed by _selection_text."""
 
         stack_row: int = self._pos_cell(position)[0]
         columns: int = self.terminal.term_screen.columns
+        first_row: int = stack_row
+        while first_row > 0 and self._row_wrapped(first_row - 1):
+            first_row -= 1
+        last_row: int = stack_row
+        while self._row_wrapped(last_row):
+            last_row += 1
         self._block_selection = False
-        self._selection = (stack_row, 0, stack_row, columns - 1)
+        self._selection = (first_row, 0, last_row, columns - 1)
         self._selection_active = True
         self._sel_hist_gen = self._history_generation()
         self.update()
@@ -2479,34 +3102,83 @@ class TerminalView(qt.QWidget):
     def find_previous(self) -> None:
         self._step_find(-1)
 
-    def _rescan_find(self) -> None:
+    def _rescan_find(self, dropped: Optional[int] = None) -> None:
         """Rebuild the hits after the stack or the grid changed under them.
 
         A history overflow or a clear shifts every recorded stack row; a
         resize or a font zoom changes every recorded column. Either way the old
         matches would highlight whatever now occupies those cells, so they are
-        rescanned and the first visible hit is selected again - leaving the
-        counter on a stale "3 of 12" would be a lie.
+        rescanned - leaving the counter on a stale "3 of 12" would be a lie.
+
+        *dropped* is given when output did it: the ``history_generation``
+        delta, i.e. the rows that fell off a full history, or 1 for a clear
+        (which leaves no hit to keep anyway). The current hit is then looked
+        up *dropped* rows higher and kept, and nothing scrolls. Selecting the first visible hit there, as a resize
+        does, moved the view to a hit on every line a full history dropped,
+        so a reader at the bottom was thrown into the scrollback while the
+        shell kept printing.
         """
         if not self._find_query:
+            return
+        if dropped is not None:
+            self._follow_find_matches(dropped)
             return
         self._rebuild_find_matches()
         self._find_index = -1
         self._find_current_row = -1
         self._find_current_span = None
+        self._find_current_extra = {}
         if self._find_matches:
             self.find_next()
         else:
             self._find_bar.set_status("No matches")
             self.update()
 
+    def _follow_find_matches(self, dropped: int) -> None:
+        """Rescan after the history moved by *dropped* generations (rows that
+        left the stack; a clear counts 1), keeping the current hit if it is
+        still there, without moving the view."""
+        current: Optional[Tuple[int, int]] = None
+        if 0 <= self._find_index < len(self._find_matches):
+            row, column = self._find_matches[self._find_index]
+            current = (row - dropped, column)
+        self._rebuild_find_matches()
+        self._find_index = -1
+        self._find_current_row = -1
+        self._find_current_span = None
+        self._find_current_extra = {}
+        if current is not None and current in self._find_matches:
+            index: int = self._find_matches.index(current)
+            self._find_index = index
+            parts: List[Tuple[int, int, int]] = self._find_parts[index]
+            self._find_current_row = parts[0][0]
+            self._find_current_span = (parts[0][1], parts[0][2])
+            self._find_current_extra = {
+                part_row: (part_start, part_end)
+                for part_row, part_start, part_end in parts[1:]
+            }
+            self._find_bar.set_status(
+                "{} of {}".format(index + 1, len(self._find_matches))
+            )
+        elif self._find_matches:
+            self._find_bar.set_status("{} matches".format(len(self._find_matches)))
+        else:
+            self._find_bar.set_status("No matches")
+        # Each row's highlights are part of its frame key, so the paint
+        # renders exactly the rows whose hits changed; a full update() here
+        # re-rendered the whole view on every line a full history dropped.
+        self._show_frame()
+
     def _clear_find_highlights(self) -> None:
+        self._find_line_cache = {}
         self._find_query = ""
         self._find_matches = []
+        self._find_parts = []
         self._find_spans = {}
         self._find_index = -1
         self._find_current_row = -1
         self._find_current_span = None
+        self._find_current_extra = {}
         self._find_bar.set_status("")
 
     def _on_find_query(self, text: str) -> None:
@@ -2515,6 +3187,7 @@ class TerminalView(qt.QWidget):
         self._find_index = -1
         self._find_current_row = -1
         self._find_current_span = None
+        self._find_current_extra = {}
         self._rebuild_find_matches()
         if not text:
             self._find_bar.set_status("")
@@ -2530,46 +3203,129 @@ class TerminalView(qt.QWidget):
     def _rebuild_find_matches(self) -> None:
         """Scan the whole stack for the current query.
 
-        Rows are scanned top to bottom and columns left to right, so the match
-        list is already in navigation order. Case folding is applied per row
-        and only when it preserves the length: a fold that changed the length
-        would shift every column the highlight is drawn at, so such a row is
-        matched case-sensitively instead.
+        The stack is scanned one logical line at a time - a row and the rows
+        it soft-wraps onto - so a hit that runs across a wrap is found; each
+        such hit is recorded as one part per row. Lines are scanned top to
+        bottom and columns left to right, so the match list is already in
+        navigation order. Case folding is applied per character, and only
+        where it keeps the length (fold_for_find): a fold that changed the
+        length would shift every column the highlight is drawn at. It used
+        to be decided per line, so one such character (U+0130) made the
+        whole line, wrapped rows included, case-sensitive.
+
+        Reading the cells is what costs (~50 ms per keystroke for 1000 rows,
+        and again for every row a streaming command pushed out of a full
+        scrollback). A line that ends inside the scrollback is read once and
+        cached under its first row object: the cache keeps the row objects
+        alive, so an id() cannot be reused while its entry exists, and an
+        entry is only taken while exactly those objects are still at the rows
+        being scanned. A reflow builds new row objects, a clear drops them and
+        an overflow shifts them, so no counter has to agree with the screen.
+        Rows on the live screen change constantly and are always read.
         """
         self._find_matches = []
+        self._find_parts = []
         self._find_spans = {}
         self._find_gen = self._history_generation()
         needle: str = self._find_query
         if not needle or self._in_alt():
+            # Nothing to scan for: release the cached lines too, or they keep
+            # rows alive that have long left the history.
+            self._find_line_cache = {}
             return
-        needle_folded: str = needle.lower()
+        needle_folded: str = fold_for_find(needle)
         screen: ExtendedScreen = self.terminal.term_screen
-        stack_end: int = self._history_len() + screen.lines
-        for stack_row in range(max(stack_end, 0)):
+        if self._find_cache_columns != screen.columns:
+            self._find_line_cache = {}
+            self._find_cache_columns = screen.columns
+        cache: Dict[int, FindLine] = self._find_line_cache
+        kept: Dict[int, FindLine] = {}
+        history: List[Any] = list(screen.history.top)
+        history_len: int = len(history)
+        stack_end: int = self._stack_end()
+        stack_row: int = 0
+        while stack_row < stack_end:
+            entry: Optional[FindLine] = None
+            if stack_row < history_len:
+                entry = cache.get(id(history[stack_row]))
+                if entry is not None:
+                    span: int = len(entry.rows)
+                    if stack_row + span > history_len or any(
+                        history[stack_row + k] is not entry.rows[k] for k in range(span)
+                    ):
+                        entry = None
+            if entry is None:
+                entry = self._find_line_at(stack_row)
+            if stack_row + len(entry.rows) <= history_len:
+                kept[id(entry.rows[0])] = entry
+            self._match_find_line(entry, stack_row, needle_folded)
+            stack_row += len(entry.rows)
+        self._find_line_cache = kept
+
+    def _find_line_at(self, stack_row: int) -> FindLine:
+        """Read the logical line starting at *stack_row*: per character, the
+        stack row and the first and last screen column of its cell (see
+        _row_text_columns)."""
+        rows: List[Any] = []
+        characters: List[str] = []
+        offsets: List[int] = []
+        first: List[int] = []
+        last: List[int] = []
+        stack_end: int = self._stack_end()
+        while True:
             text: str
-            first: List[int]
-            last: List[int]
-            text, first, last = self._row_text_columns(stack_row)
-            folded: str = text.lower()
-            if len(folded) == len(text):
-                haystack: str = folded
-                target: str = needle_folded
-            else:
-                haystack = text
-                target = needle
-            spans: List[Tuple[int, int]] = []
-            start: int = haystack.find(target)
-            while start != -1:
-                # Text indices -> screen columns (see _row_text_columns). Two
-                # hits inside one multi-codepoint cell land on the same cell
-                # and are reported once.
-                span: Tuple[int, int] = (first[start], last[start + len(target) - 1])
-                if not spans or spans[-1][0] != span[0]:
-                    spans.append(span)
-                    self._find_matches.append((stack_row, span[0]))
-                start = haystack.find(target, start + 1)
-            if spans:
-                self._find_spans[stack_row] = spans
+            row_first: List[int]
+            row_last: List[int]
+            text, row_first, row_last = self._row_text_columns(stack_row)
+            wrapped: bool = self._row_wrapped(stack_row)
+            limit: int = self._row_content_columns(stack_row)
+            offset: int = len(rows)
+            rows.append(self._stack_row_cells(stack_row))
+            for index, character in enumerate(text):
+                if row_first[index] >= limit:
+                    break
+                characters.append(character)
+                offsets.append(offset)
+                first.append(row_first[index])
+                last.append(row_last[index])
+            stack_row += 1
+            if not wrapped or stack_row >= stack_end:
+                break
+        line: str = "".join(characters)
+        return FindLine(tuple(rows), fold_for_find(line), offsets, first, last)
+
+    def _match_find_line(self, entry: FindLine, stack_row: int, target: str) -> None:
+        """Record every hit of *target* in *entry*, which starts at
+        *stack_row*: text indices become (row, screen column) parts, one per
+        row the hit touches. Two hits inside one multi-codepoint cell land on
+        the same cell and are reported once."""
+        haystack: str = entry.haystack
+        start: int = haystack.find(target)
+        if start == -1:
+            return
+        offsets: List[int] = entry.offsets
+        first: List[int] = entry.first
+        last: List[int] = entry.last
+        previous: Optional[Tuple[int, int]] = None
+        while start != -1:
+            stop: int = start + len(target) - 1
+            anchor: Tuple[int, int] = (stack_row + offsets[start], first[start])
+            if anchor != previous:
+                previous = anchor
+                parts: List[Tuple[int, int, int]] = []
+                for index in range(start, stop + 1):
+                    row: int = stack_row + offsets[index]
+                    if parts and parts[-1][0] == row:
+                        parts[-1] = (row, parts[-1][1], last[index])
+                    else:
+                        parts.append((row, first[index], last[index]))
+                self._find_matches.append(anchor)
+                self._find_parts.append(parts)
+                for part_row, part_start, part_end in parts:
+                    self._find_spans.setdefault(part_row, []).append(
+                        (part_start, part_end)
+                    )
+            start = haystack.find(target, start + 1)
 
     def _step_find(self, direction: int) -> None:
         if not self._find_matches:
@@ -2602,15 +3358,20 @@ class TerminalView(qt.QWidget):
         stack_row: int
         start: int
         stack_row, start = self._find_matches[index]
-        # The span was converted to screen columns by the scan; recomputing
-        # it from the query length would undo that after a wide glyph.
-        end: int = start + len(self._find_query) - 1
-        for span_start, span_end in self._find_spans.get(stack_row, []):
-            if span_start == start:
-                end = span_end
-                break
-        self._find_current_row = stack_row
-        self._find_current_span = (start, end)
+        # The parts were converted to screen columns by the scan; recomputing
+        # them from the query length would undo that after a wide glyph.
+        parts: List[Tuple[int, int, int]] = (
+            self._find_parts[index]
+            if index < len(self._find_parts)
+            else [(stack_row, start, start + len(self._find_query) - 1)]
+        )
+        self._find_current_row = parts[0][0]
+        self._find_current_span = (parts[0][1], parts[0][2])
+        # The rest of a hit that runs across a soft wrap.
+        self._find_current_extra = {
+            part_row: (part_start, part_end)
+            for part_row, part_start, part_end in parts[1:]
+        }
         self._scroll_to_stack_row(stack_row)
         self._find_bar.set_status("{} of {}".format(index + 1, len(self._find_matches)))
         self.update()
@@ -2672,13 +3433,15 @@ class TerminalView(qt.QWidget):
         self._recompute_geometry()
         self._place_copy_toast()
         self._place_find_bar()
-        if self._find_query:
-            self._rescan_find()
         if self.isVisible():
             cols: int
             rows: int
             cols, rows = self._terminal_size()
             self.resize_event.emit(cols, rows)
+        # After the resize: it re-wraps the screen, and hits scanned before
+        # it described the old grid.
+        if self._find_query:
+            self._rescan_find()
         self.update()
 
     # ------------------------------------------------------------------
@@ -2742,7 +3505,56 @@ class TerminalView(qt.QWidget):
             return
         uri: Optional[str] = self._hyperlink_at(position)
         if uri is not None:
+            self._open_link(uri)
+
+    def _open_link(self, uri: str) -> None:
+        """Open a hyperlink target without ever running it.
+
+        Web links go to the system's URL opener. A ``file:`` link is never
+        handed to it, because the system opener would *execute* an .exe or
+        .bat target: a file opens in Ex.Co.'s editor, a directory is shown
+        selected in the system file manager (which runs nothing). Any other
+        scheme, and a URI that does not parse, is refused with a status-bar
+        message.
+        """
+        url: qt.QUrl = qt.QUrl(uri)
+        scheme: str = url.scheme().lower() if url.isValid() else ""
+        if scheme in WEB_LINK_SCHEMES:
             functions.open_url(uri)
+            return
+        if scheme == "file":
+            path: Optional[str] = local_link_path(url)
+            if path is None:
+                self._status_message(
+                    "Terminal: refused to open link to another host '{}'".format(uri)
+                )
+                return
+            if path and os.path.isdir(path):
+                functions.open_item_in_explorer(path)
+                return
+            if path and os.path.isfile(path):
+                main_form: Any = getattr(self.terminal, "main_form", None)
+                open_file: Any = getattr(main_form, "open_file", None)
+                if callable(open_file):
+                    open_file(file=path)
+                    return
+            self._status_message("Terminal: cannot open link target '{}'".format(uri))
+            return
+        self._status_message("Terminal: refused to open link '{}'".format(uri))
+
+    def _status_message(self, text: str) -> None:
+        """Show *text* in the main window's status bar, if there is one."""
+        main_form: Any = getattr(self.terminal, "main_form", None)
+        display: Any = getattr(main_form, "display", None)
+        write: Any = getattr(display, "write_to_statusbar", None)
+        if not callable(write):
+            return
+        try:
+            write(text, 6000)
+        except Exception:
+            # A statusbar that is already torn down (application shutting
+            # down) must not break the caller.
+            pass
 
     def _mouse_button_code(self, button: qt.Qt.MouseButton) -> int:
         if button == qt.Qt.MouseButton.LeftButton:
@@ -2787,9 +3599,10 @@ class TerminalView(qt.QWidget):
             # produces. openTUI's core only grows its selection from these
             # "drag" events; forwarding the button alone (a burst of downs) is
             # what left opencode with no selectable region to copy and no
-            # "Copied to clipboard" toast. Without SGR the distinction is
-            # inexpressible, so fall back to the plain button code.
-            code = (32 | button) if screen.sgr_mouse else button
+            # "Copied to clipboard" toast. The X10/normal encoding carries the
+            # same motion bit (a left drag is 32 + 32 = '@'); without it every
+            # drag step read as a new press.
+            code = 32 | button
         elif pressed:
             code = button
         elif screen.sgr_mouse:
@@ -2800,9 +3613,10 @@ class TerminalView(qt.QWidget):
             # app's "pressed" set dirty.
             code = button
         else:
-            # X10-style has no release marker: the release uses button + 3
-            # (left=3, middle=4, right=5).
-            code = button + 3
+            # X10/normal encoding has no per-button release: every release
+            # is code 3. 'button + 3' sent 4 and 5 for the middle and right
+            # buttons, which read as a Shift- or Meta-modified press.
+            code = 3
         if screen.sgr_mouse:
             # SGR (1006): CSI < b ; x ; y M/m. Motion-drags use the lowercase
             # 'm' pressRelease like the xterm/WezTerm convention.
@@ -2840,7 +3654,7 @@ class TerminalView(qt.QWidget):
         ):
             uri: Optional[str] = self._hyperlink_at(event.position())
             if uri is not None:
-                functions.open_url(uri)
+                self._open_link(uri)
                 # A deliberate link click is not a press the app should ever
                 # see: drop the anchor so the release reports nothing.
                 self._press_cell = None
@@ -2981,13 +3795,15 @@ class TerminalView(qt.QWidget):
             self.send_text.emit("\x1b[I")
         # The unfocused cursor is hollow, so gaining focus must repaint the
         # cursor cell even without any output.
-        self.update()
+        # Focus changes only the cursor, which is drawn over the frame.
+        self._show_frame()
         return super().focusInEvent(event)
 
     def focusOutEvent(self, event: qt.QFocusEvent) -> None:  # type: ignore[override]
         if self.terminal.term_screen.focus_report:
             self.send_text.emit("\x1b[O")
-        self.update()
+        # Focus changes only the cursor, which is drawn over the frame.
+        self._show_frame()
         return super().focusOutEvent(event)
 
     def _tick_autoscroll(self) -> None:
@@ -3042,9 +3858,18 @@ class TerminalView(qt.QWidget):
         # so a link inside a selected region still reads as selected.
         hover_col: int = int(event.position().x() / self._char_width)
         hover_row: int = int(event.position().y() / self._char_height)
-        if self._link_at_stack(
+        hover_uri: Optional[str] = self._link_at_stack(
             self._stack_row(hover_row), hover_col
-        ) is not None and not self._is_selected(hover_row, hover_col):
+        )
+        # The target as a tooltip: the text a link is drawn on need not say
+        # where it points, so the user can see that before clicking.
+        # Escaped and forced to rich text: Qt renders a tooltip that merely
+        # looks like markup as HTML, so a URI carrying "<h1>..." could
+        # display a different address than the one it opens.
+        tooltip: str = "<qt>{}</qt>".format(html.escape(hover_uri)) if hover_uri else ""
+        if tooltip != self.toolTip():
+            self.setToolTip(tooltip)
+        if hover_uri is not None and not self._is_selected(hover_row, hover_col):
             self.setCursor(qt.Qt.CursorShape.PointingHandCursor)
         else:
             self.setCursor(
@@ -3230,12 +4055,18 @@ class TerminalView(qt.QWidget):
         event.accept()
 
     def _drop_path_quoted(self, path: str) -> str:
-        """Shell-escaped form of a dropped path: single path kept bare,
-        any whitespace wrapped in double quotes so the shell does not split
-        it into two arguments."""
-        if " " in path or "\t" in path:
-            return '"' + path + '"'
-        return path
+        """A dropped path as one argument for the running shell: kept bare
+        when nothing in it is special, otherwise quoted the way that shell
+        needs (double quotes for cmd.exe, single quotes for PowerShell and
+        POSIX shells, which expand '$' and backticks inside double ones)."""
+        return quote_path(path, self._shell_kind())
+
+    def _shell_kind(self) -> str:
+        """Quoting rules of the terminal's shell (gui.terminal.backend)."""
+        kind_of: Any = getattr(self.terminal, "shell_kind", None)
+        if callable(kind_of):
+            return str(kind_of())
+        return shell_kind_of(None, data.on_windows)
 
     def dragEnterEvent(self, event: qt.QDragEnterEvent) -> None:  # type: ignore[override]
         mime: Optional[qt.QMimeData] = event.mimeData()
@@ -3250,19 +4081,25 @@ class TerminalView(qt.QWidget):
             event.ignore()
             return
         if mime.hasUrls():
+            # A local file as its quoted path; any other URL (a link dragged
+            # from a browser) as its address, quoted the same way - dropping
+            # one used to paste nothing at all.
             pieces: List[str] = [
-                self._drop_path_quoted(url.toLocalFile().replace("/", os.sep))
+                self._drop_path_quoted(
+                    url.toLocalFile().replace("/", os.sep)
+                    if url.isLocalFile()
+                    else url.toString()
+                )
                 for url in mime.urls()
-                if url.toLocalFile()
+                if url.isLocalFile() or url.isValid()
             ]
-            text: str = " ".join(pieces)
+            text: str = " ".join(pieces) or mime.text()
         else:
             text = mime.text()
-        if text:
-            # Reuse the paste channel: UTF-8-sanitized in the terminal slot
-            # and wrapped in bracketed-paste markers when the app asked for
-            # them, exactly like a middle-click or menu paste.
-            self.paste_event.emit(text)
+        # The same paste path as a middle-click or menu paste: control
+        # characters removed and, when the app asked for it, bracketed - a
+        # dropped multi-line text used to run line by line.
+        self._emit_paste(text)
         event.acceptProposedAction()
 
     def contextMenuEvent(self, event: qt.QContextMenuEvent) -> None:  # type: ignore[override]
@@ -3286,8 +4123,10 @@ class TerminalView(qt.QWidget):
         uri: Optional[str] = self._hyperlink_at(qt.QPointF(event.pos()))
         if uri is not None:
             open_action: qt.QAction = qt.QAction("Open Link", self)
-            open_action.setToolTip("Open the hyperlink in the browser")
-            open_action.triggered.connect(functools.partial(functions.open_url, uri))
+            open_action.setToolTip(
+                "Open the hyperlink: a web link in the browser, a file in the editor"
+            )
+            open_action.triggered.connect(functools.partial(self._open_link, uri))
             context_menu.addAction(open_action)
             copy_link_action: qt.QAction = qt.QAction("Copy Link Address", self)
             copy_link_action.setToolTip("Copy the hyperlink target to the clipboard")
@@ -3427,6 +4266,79 @@ class TerminalView(qt.QWidget):
         qt.Qt.Key.Key_F12: "\x1b[24~",
     }
 
+    # Keys the Kitty protocol reports by their legacy control code.
+    _KITTY_SPECIAL_KEYS: Dict[int, int] = {
+        qt.Qt.Key.Key_Escape: 27,
+        qt.Qt.Key.Key_Return: 13,
+        qt.Qt.Key.Key_Enter: 13,
+        qt.Qt.Key.Key_Tab: 9,
+        qt.Qt.Key.Key_Backtab: 9,
+        qt.Qt.Key.Key_Backspace: 127,
+    }
+
+    def _kitty_key(
+        self,
+        key: int,
+        text: str,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+        native_key: int = 0,
+    ) -> Optional[str]:
+        """The Kitty flag-1 encoding of a key press, None to use the legacy one.
+
+        Unmodified Enter, Tab and Backspace stay legacy, as the protocol
+        requires, so ``reset`` can still be typed after a program left the
+        flags behind. Ctrl+Enter keeps its line feed (see keyPressEvent).
+        A character typed with Shift alone is text. On Windows AltGr arrives
+        as Ctrl+Alt; when it produced a character, that character is sent.
+
+        The protocol reports a key by its unshifted codepoint. Qt may hand
+        over the shifted symbol instead (Ctrl+Shift+1 as Key_Exclam), and only
+        the keyboard layout knows which key that was; on Windows the virtual
+        key (*native_key*) says it for the digit and letter keys, which are
+        mapped back. Other shifted symbols are reported as Qt names them.
+        """
+        if key == qt.Qt.Key.Key_Backtab:
+            shift = True
+        bits: int = (1 if shift else 0) + (2 if alt else 0) + (4 if ctrl else 0)
+        bits += 8 if meta else 0
+        code: Optional[int] = self._KITTY_SPECIAL_KEYS.get(key)
+        if code is not None:
+            if code == 13 and ctrl and not (shift or alt or meta):
+                return None
+            if code != 27 and bits == 0:
+                return None
+        else:
+            if not (ctrl or alt or meta):
+                return None
+            if ctrl and alt and text and text.isprintable():
+                return None
+            code = self._kitty_text_key_code(key)
+            if code is None:
+                return None
+            if shift and data.platform == "Windows":
+                if 0x30 <= native_key <= 0x39:
+                    code = native_key
+                elif 0x41 <= native_key <= 0x5A:
+                    code = native_key + 32
+        if bits == 0:
+            return "\x1b[{}u".format(code)
+        return "\x1b[{};{}u".format(code, bits + 1)
+
+    @staticmethod
+    def _kitty_text_key_code(key: int) -> Optional[int]:
+        """The Kitty key code of a text key: its unshifted codepoint (a
+        letter in lower case); None for a key that is not text."""
+        if qt.Qt.Key.Key_A <= key <= qt.Qt.Key.Key_Z:
+            return key + 32
+        if key == qt.Qt.Key.Key_Space or 0x21 <= key <= 0x7E:
+            return int(key)
+        if 0xA0 <= key < 0x110000 and chr(key).isprintable():
+            return ord(chr(key).lower()[0])
+        return None
+
     def _modifier_param(self, modifiers: qt.Qt.KeyboardModifier) -> int:
         return self._MODIFIER_PARAM.get(cast(int, modifiers.value), 1)
 
@@ -3450,6 +4362,7 @@ class TerminalView(qt.QWidget):
         return "\x1b[{}~".format(code)
 
     def keyPressEvent(self, event: qt.QKeyEvent) -> None:  # type: ignore[override]
+        self._hold_cursor_visible()
         modifiers: qt.Qt.KeyboardModifier = event.modifiers()
         key: int = event.key()
         text: str = event.text()
@@ -3529,6 +4442,28 @@ class TerminalView(qt.QWidget):
                 event.accept()
                 return
 
+        # Kitty keyboard protocol, "disambiguate escape codes" (flag 1): Esc,
+        # modified Enter/Tab/Backspace and every Ctrl/Alt/Super chord on a
+        # text key arrive as CSI code ; modifiers u, so an application can
+        # tell Esc from the start of a sequence, Ctrl+I from Tab or Ctrl+H
+        # from Backspace. Cursor and function keys keep their encodings,
+        # which are unambiguous already.
+        screen_flags: int = self.terminal.term_screen.keyboard_flags
+        if screen_flags & 1:
+            kitty: Optional[str] = self._kitty_key(
+                key,
+                text,
+                bool(shift),
+                bool(ctrl),
+                bool(alt),
+                bool(meta),
+                event.nativeVirtualKey(),
+            )
+            if kitty is not None:
+                self.send_text.emit(kitty)
+                event.accept()
+                return
+
         # Cursor keys and editing keys
         output: Optional[str] = None
         if key == qt.Qt.Key.Key_Up:
@@ -3561,15 +4496,28 @@ class TerminalView(qt.QWidget):
                     qt.Qt.Key.Key_F3: "R",
                     qt.Qt.Key.Key_F4: "S",
                 }
-                output = "\x1b[1;{};{}".format(mod_param, letters[key])
+                output = "\x1b[1;{}{}".format(mod_param, letters[key])
+                if key == qt.Qt.Key.Key_F3 and screen_flags & 1:
+                    # CSI 1;<mod> R is also a cursor position report; the
+                    # Kitty protocol sends F3 as CSI 13;<mod> ~ instead.
+                    output = "\x1b[13;{}~".format(mod_param)
             elif mod_param > 1:
                 output = base.replace("~", ";{}~".format(mod_param), 1)
             else:
                 output = base
         elif key == qt.Qt.Key.Key_Backspace:
             # Alt+Backspace is ESC DEL (readline's backward-kill-word); a bare
-            # DEL deleted one character instead.
-            output = "\x1b\x7f" if alt and not ctrl else "\x7f"
+            # DEL deleted one character instead. Ctrl+Backspace is ^H, as in
+            # Windows Terminal and VTE, which PSReadLine binds to
+            # BackwardKillWord; it used to be a plain DEL.
+            if ctrl and alt:
+                output = "\x1b\x08"
+            elif ctrl:
+                output = "\x08"
+            elif alt:
+                output = "\x1b\x7f"
+            else:
+                output = "\x7f"
         elif key in (qt.Qt.Key.Key_Return, qt.Qt.Key.Key_Enter):
             if ctrl and not alt and not meta:
                 # Ctrl+Enter: Windows Terminal sends a line feed (Ctrl+J)
@@ -3577,20 +4525,6 @@ class TerminalView(qt.QWidget):
                 # Windows console host does not translate a CSI-u Ctrl+Enter
                 # reliably, so follow the Windows Terminal convention.
                 output = "\n"
-            elif self.terminal.term_screen.keyboard_flags & 1 and (
-                alt or shift or meta
-            ):
-                # Kitty keyboard protocol: a modified Enter arrives as
-                # CSI u (key 13 + XTerm-style modifier) so applications
-                # can tell it apart from a plain Enter.
-                mod_param = (
-                    1
-                    + (1 if shift else 0)
-                    + (2 if alt else 0)
-                    + (4 if ctrl else 0)
-                    + (8 if meta else 0)
-                )
-                output = "\x1b[13;{}u".format(mod_param)
             else:
                 output = "\r"
         elif key in (qt.Qt.Key.Key_Tab, qt.Qt.Key.Key_Backtab):
@@ -3658,4 +4592,7 @@ class TerminalView(qt.QWidget):
             rows: int
             cols, rows = self._terminal_size()
             self.resize_event.emit(cols, rows)
+        # A new font re-wraps the screen like a zoom; rescan the hits.
+        if self._find_query:
+            self._rescan_find()
         self.update()

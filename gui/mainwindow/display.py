@@ -1215,6 +1215,14 @@ class Display:
             create_lexer(lexers.Zig, "Zig"),
             lexers_menu,
         )
+        Liquid_action = create_action(
+            "Liquid",
+            None,
+            "Change document lexer to: Liquid",
+            "language_icons/html5-original.svg",
+            create_lexer(lexers.Liquid, "Liquid"),
+            lexers_menu,
+        )
         CSharp_action = create_action(
             "C#",
             None,
@@ -1306,6 +1314,7 @@ class Display:
         lexers_menu.addAction(Java_action)
         lexers_menu.addAction(JavaScript_action)
         lexers_menu.addAction(json_action)
+        lexers_menu.addAction(Liquid_action)
         lexers_menu.addAction(LUA_action)
         lexers_menu.addAction(MAKEFILE_action)
         lexers_menu.addAction(MATLAB_action)

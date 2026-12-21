@@ -53,6 +53,7 @@ class LanguageIcon(enum.Enum):
     ZIG = "language_icons/zig-original.svg"
     RUST = "language_icons/rust-original.svg"
     GO = "language_icons/go-original.svg"
+    LIQUID = "language_icons/html5-original.svg"
     INI = "tango_icons/document-properties.png"
     TEXT = "tango_icons/text-x-generic.png"
     UNKNOWN = "tango_icons/file.png"
@@ -130,6 +131,7 @@ supported_file_extentions = {
     "zig": [".zig", ".zon"],
     "rust": [".rs"],
     "go": [".go"],
+    "liquid": [".liquid"],
 }
 
 
